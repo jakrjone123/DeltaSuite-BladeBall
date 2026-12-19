@@ -1,29 +1,30 @@
-# Delta Suite — Blade Ball (`v1.0`)
+# Delta Suite — Blade Ball (`v1.1`)
 
-Script modular compacto en Luau para **Blade Ball** con UI táctica Obsidian (`472 x 396`), motor predictivo cuadrático de alta precisión (**Auto Parry**, **Auto Spam / Clash**, **Aim & Curve Control**, **Auto Ability**, **Parry Ring Visualizer** y **Player ESP**).
+Script modular compacto en Luau para **Blade Ball** con UI táctica Obsidian (`472 x 396`), pipeline nativo de parry `SwordsController` (`Native PRY`), extrapolación sub-paquete a `240Hz` + ecuación cuadrática de impacto (`solveQuadraticTTI`), **Auto Spam / Clash**, **Aim & Curve Control**, **Auto Ability**, **Parry Ring Visualizer** y **Clean Player ESP** estabilizado al píxel.
 
 ## Ejecución rápida (Loadstring)
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/jakrjone123/DeltaSuite-BladeBall/main/BladeBall.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/jakrjone123/DeltaSuite-BladeBall/main/BladeBall.luau?cb=" .. tostring(os.time())))()
 ```
 
 Con cargador (`loader.luau`):
 
 ```lua
-loadstring(game:HttpGet("https://raw.githubusercontent.com/jakrjone123/DeltaSuite-BladeBall/main/loader.luau"))()
+loadstring(game:HttpGet("https://raw.githubusercontent.com/jakrjone123/DeltaSuite-BladeBall/main/loader.luau?cb=" .. tostring(os.time())))()
 ```
 
-## Características principales
+## Características principales (`v1.1`)
 
 - **UI táctica compacta estilo Obsidian (`472 x 396`)**
-  - Tema oscuro translúcido arrastrable con 3 pestañas (`Parry`, `Curve`, `Visuals`), lectura de FPS / ping en cabecera, barra de telemetría en tiempo real (`Speed`, `TTI`, `SPAM`), tecla `RightControl` para ocultar y botón `Unload Script`.
-- **Auto Parry de precisión matemática (`solveQuadraticTTI` + Mediana Ping + Anti-Curve)**
-  - Descubrimiento automático del remoto de parry (`ParryAttempt`, `ParryButtonPress`, aprendizaje pasivo por `__namecall` sin `OP_NAMECALL`) con método configurable (`Auto`, `Remote`, `Keypress F`).
-  - Ecuación cuadrática de impacto (`0.5·a·t² + v·t - d = 0`) con fusión `AssemblyLinearVelocity` + `zoomies` + desplazamiento, filtro de mediana de 3 muestras en ping y verificación de punto de aproximación más cercano (`CPA`) para filtrar curvas falsas sin fallar bolas rápidas ni re-parries.
-- **Auto Spam / Clash inteligente**
-  - Detección automática de duelos a corta distancia mediante historial de deflexiones + distancia dinámica por velocidad (`15 – 60 Hz`), además de activación manual configurable (`X`).
+  - Tema oscuro translúcido arrastrable con 3 pestañas (`Parry`, `Curve`, `Visuals`), lectura de FPS / ping real en cabecera, barra de estado en vivo (`Native PRY`, `Speed`, `TTI`, `SPAM`), tecla `RightControl` para ocultar y botón `Unload Script`.
+- **Auto Parry nativo ultra preciso (`Native PRY` + Sub-Packet Dead-Reckoning + Quadratic TTI)**
+  - Dispara el parry real de `SwordsController` (`Hotbar.Block`) a identidad de juego (`2`) evitando remotos señuelo (`ParryAttempt`) y conservando animaciones, `ParryFuncTiming` y cifrado `PRY`.
+  - Extrapola la posición real de la bola entre paquetes de red (`50–65ms`) usando la velocidad autoritativa de `zoomies` (`LinearVelocity`) + `AssemblyLinearVelocity`, eliminando tanto el retraso entre paquetes como picos falsos de velocidad.
+  - Ecuación cuadrática de impacto (`0.5·a·t² + v·t - d = 0`), filtro de mediana de 3 muestras en ping, compatibilidad con `BallV1` (`realBall`) y `UseBall2` (`CollisionWhitelist`), detección de `IsInTimeHoleAOE` y filtro `Anti-Curve` proporcional a la velocidad.
+- **Auto Spam / Clash con desbloqueo instantáneo**
+  - Combina eventos del servidor (`ParrySuccess` y `ParrySuccessAll`) con desbloqueo silencioso `OnParrySuccess(true)` para sostener duelos rápidos (`15–60 Hz`) sin bloqueo por enfriamiento local, además de tecla manual (`X`).
 - **Aim & Curve Control (`Silent Remote` o `Smooth Flick`)**
-  - 8 estilos de trayectoria (`Smart Curve`, `Straight`, `High Up`, `Down`, `Left`, `Right`, `Backwards`, `Random`), selección de objetivo (`Closest`, `Crosshair`, `Farthest`), fuerza y elevación ajustables sin sacudir tu cámara en modo `Silent Remote`.
-- **Auto Ability, Follow Ball y Visuals**
-  - Rescate automático de emergencia (`Emergency`) o agresivo (`Aggressive`), seguimiento inteligente de bola que cede al usar `W/A/S/D`, anillo 3D de rango de parry dinámico (`Parry Range Ring`), línea de trayectoria + punto de impacto, telemetría en la bola y **Player ESP** completo.
+  - 8 estilos (`Smart Curve`, `Straight`, `High Up`, `Down`, `Left`, `Right`, `Backwards`, `Random`), priorización inteligente de enemigos con parry en enfriamiento (`ParryHighlight`) y curva silenciosa sin mover tu cámara.
+- **Player ESP limpio y estabilizado Post-Cámara**
+  - Renderizado en `RenderPriority.Last` con proyección vertical pura desde `HumanoidRootPart` (inmune a piruetas R6 `Twirl`), suavizado exponencial + ajuste exacto al píxel (`math.floor`), esquinas con borde oscuro nítido, separación real entre objetivo de la bola (`● Nombre` en coral) y enemigos con parry en enfriamiento (`CD` en ámbar) + habilidad equipada.
