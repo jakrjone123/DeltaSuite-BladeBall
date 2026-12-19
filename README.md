@@ -1,4 +1,4 @@
-# Delta Suite — Blade Ball (`v1.2`)
+# Delta Suite — Blade Ball (`v1.3`)
 
 Script modular compacto en Luau para **Blade Ball** con UI táctica Obsidian (`472 x 396`), pipeline nativo de parry `SwordsController` (`Native PRY`), extrapolación sub-paquete a `240Hz` + ecuación cuadrática de impacto (`solveQuadraticTTI`), **Auto Spam / Clash**, **Aim & Curve Control**, **Auto Ability**, **Parry Ring Visualizer** y **Clean Player ESP** estabilizado al píxel.
 
@@ -21,7 +21,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/jakrjone123/DeltaSuit
 - **Auto Parry nativo ultra preciso (`Native PRY` + Sub-Packet Dead-Reckoning + Quadratic TTI)**
   - Dispara el parry real de `SwordsController` (`Hotbar.Block`) a identidad de juego (`2`) evitando remotos señuelo (`ParryAttempt`) y conservando animaciones, `ParryFuncTiming` y cifrado `PRY`.
   - Extrapola la posición real de la bola entre paquetes de red (`50–65ms`) usando la velocidad autoritativa de `zoomies` (`LinearVelocity`) + `AssemblyLinearVelocity`, eliminando tanto el retraso entre paquetes como picos falsos de velocidad.
-  - Ecuación cuadrática de impacto (`0.5·a·t² + v·t - d = 0`) con **velocidad relativa al movimiento del jugador** (`relVel = ballVel - playerVel`) para calcular el `TTI`, `CPA` y `Anti-Curve` exactos al caminar hacia adelante, retroceder, saltar o moverse de lado; además incluye filtro de mediana de 3 muestras en ping, compatibilidad con `BallV1` (`realBall`) y `UseBall2` (`CollisionWhitelist`) y detección de `IsInTimeHoleAOE`.
+  - Ecuación cuadrática de impacto (`0.5·a·t² + v·t - d = 0`) con **velocidad relativa al jugador**, **compensación adaptativa por distancia** (corta `<= 18m` usa ping de ida y ventana ajustada; larga `>= 70m` amortigua ruido de aceleración y exige alineación `CPA`), radio de superficie exacto (`ballRadius`), anillo 3D que cambia de cian -> ámbar -> coral al entrar en rango de golpe y etiqueta `dist/rango · st/s · TTI`.
 - **Auto Spam / Clash con desbloqueo instantáneo**
   - Combina eventos del servidor (`ParrySuccess` y `ParrySuccessAll`) con desbloqueo silencioso `OnParrySuccess(true)` para sostener duelos rápidos (`15–60 Hz`) sin bloqueo por enfriamiento local, además de tecla manual (`X`).
 - **Aim & Curve Control (`Silent Remote` o `Smooth Flick`)**
