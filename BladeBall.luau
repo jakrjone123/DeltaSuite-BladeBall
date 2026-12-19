@@ -1,7 +1,8 @@
 --!strict
 --[[
-    Delta Suite — Blade Ball (Precision Auto Parry + Clash Spam + Curve Aim + Visualizer + Player ESP)
-    Compact Obsidian Tactical UI (472 x 396 px) | Closed-Form Quadratic TTI & CPA Trajectory Engine
+    Delta Suite — Blade Ball v1.1
+    Native SwordsController Parry Pipeline + Sub-Packet Dead-Reckoning Quadratic TTI + Stabilized Clean ESP
+    Compact Obsidian Tactical UI (472 x 396 px)
 ]]
 
 -- ============================================================================
@@ -10,7 +11,7 @@
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
-local GuiService = game:GetService("GuiService")
+local CollectionService = game:GetService("CollectionService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
@@ -133,14 +134,14 @@ local function getUiParent(): Instance
 end
 
 -- ============================================================================
--- 2. CONFIGURATION
+-- 2. CONFIGURATION (CALIBRATED FOR MAXIMUM PRECISION & CLEAN STABLE ESP)
 -- ============================================================================
 export type BindValue = Enum.KeyCode | Enum.UserInputType
 
 local Config = {
     Parry = {
         Enabled = true,
-        Method = "Auto", -- Auto | Remote | Keypress
+        Method = "Auto", -- Auto (Native BlockSignal -> Keypress -> Remote) | Native | Keypress
         Mode = "Always", -- Always | Hold | Toggle
         Key = Enum.KeyCode.Unknown :: BindValue,
         AutoSpam = true,
@@ -153,21 +154,21 @@ local Config = {
 
         PingComp = true,
         AccelCurve = true,
-        TimingOffsetMs = 8, -- -60 .. +80 ms fine calibration
-        TriggerWindowSec = 0.17, -- 0.08 .. 0.38 s base parry arrival window
-        PingFactor = 1.00, -- 0.50 .. 1.40 x RTT compensation
-        CurveSensitivity = 0.65, -- 0.20 .. 0.95 inward dot threshold
-        SpamDistance = 24, -- 10 .. 45 studs dynamic clash threshold
-        SpamRateHz = 42, -- 15 .. 60 Hz clash cadence
+        TimingOffsetMs = 0, -- -60 .. +80 ms fine calibration (0ms optimal with sub-packet dead-reckoning)
+        TriggerWindowSec = 0.14, -- 0.06 .. 0.36 s calibrated lead window before sword hitbox contact
+        PingFactor = 1.00, -- 0.50 .. 1.40 x full server-client-server RTT compensation
+        CurveSensitivity = 0.58, -- 0.20 .. 0.95 inward trajectory dot threshold
+        SpamDistance = 23, -- 10 .. 45 studs base clash threshold
+        SpamRateHz = 45, -- 15 .. 60 Hz clash cadence
     },
     Curve = {
         Enabled = true,
         Style = "Smart Curve", -- Smart Curve | Straight | High Up | Down | Left | Right | Backwards | Random
-        TargetSelect = "Closest", -- Closest | Crosshair | Lowest Dist | Farthest
+        TargetSelect = "Closest", -- Closest | Crosshair | Farthest
         Mode = "Silent Remote", -- Silent Remote | Smooth Flick
         Strength = 1.00, -- 0.10 .. 2.00 x
-        UpwardLift = 25, -- -30 .. 120 deg/stud lift bias
-        TeamCheck = false,
+        UpwardLift = 24, -- -30 .. 120 deg/stud lift bias
+        TeamCheck = true,
     },
     Ability = {
         AutoAbility = true,
@@ -182,7 +183,7 @@ local Config = {
         RingSegments = 48,
         BallTrajectory = true,
         BallTelemetry = true,
-        CurveLine = true,
+        CurveLine = false, -- Off by default for a cleaner center screen
         HideParryFX = false,
 
         EspEnabled = true,
@@ -190,10 +191,11 @@ local Config = {
         Highlights = false,
         NameTag = true,
         Distance = true,
+        AbilityTag = true, -- Cleanly displays enemy's equipped ability & parry cooldown state
         Tracers = false,
-        Arrows = true,
+        Arrows = false, -- Off by default to keep screen uncluttered
         OnlyAlive = true,
-        MaxDistance = 3000,
+        MaxDistance = 2500,
     },
     Settings = {
         MenuKey = Enum.KeyCode.RightControl :: BindValue,
@@ -236,189 +238,222 @@ local function isParryModeActive(): boolean
 end
 
 -- ============================================================================
--- 3. REMOTE DISCOVERY, PASSIVE SPY & ACTION DISPATCH
+-- 3. NATIVE SWORDSCONTROLLER DISCOVERY & AUTHENTIC PARRY DISPATCH
 -- ============================================================================
-local SpyState = rawget(Env, "__DeltaBBSpyState")
-if type(SpyState) ~= "table" then
-    SpyState = {
-        ParryRemote = nil :: Instance?,
-        ParryMethod = "FireServer",
-        ParryTemplateArgs = nil :: { any }?,
-        ParryTemplateN = 0,
-        AbilityRemote = nil :: Instance?,
-        AbilityArgs = nil :: { any }?,
-        AbilityN = 0,
-        HookInstalled = false,
-        ActiveToken = 0,
-    }
-    Env.__DeltaBBSpyState = SpyState
-end
+local NativeDispatch = {
+    BlockBtn = nil :: GuiButton?,
+    AbilityBtn = nil :: GuiButton?,
+    SwordsCtrl = nil :: any,
+    SwordsBlockFn = nil :: ((...any) -> (...any))?,
+    LastResolveAt = 0,
+    LastNativeFireAt = 0,
+    ServerParryConfirmedAt = 0,
+    GlobalDeflectTimes = {} :: { number },
+}
 
-local MyToken = (tonumber(SpyState.ActiveToken) or 0) + 1
-SpyState.ActiveToken = MyToken
+local hasFiresignal = (type(firesignal) == "function")
+local hasGetConns = (type(getconnections) == "function")
+local hasGetUpvals = (type(debug) == "table" and type((debug :: any).getupvalues) == "function")
+    or (type(getupvalues) == "function")
+local getUpvaluesFn: ((any) -> { [any]: any })? = (type(debug) == "table" and (debug :: any).getupvalues)
+    or (type(getupvalues) == "function" and getupvalues or nil)
+local getIdentityFn: (() -> number)? = (type(getthreadidentity) == "function" and getthreadidentity)
+    or (type(syn) == "table" and type((syn :: any).get_thread_identity) == "function" and (syn :: any).get_thread_identity)
+    or nil
+local setIdentityFn: ((number) -> ())? = (type(setthreadidentity) == "function" and setthreadidentity)
+    or (type(syn) == "table" and type((syn :: any).set_thread_identity) == "function" and (syn :: any).set_thread_identity)
+    or nil
 
-local function isValidRemoteInstance(inst: Instance?): boolean
-    return typeof(inst) == "Instance"
-        and inst.Parent ~= nil
-        and (inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent") or inst:IsA("RemoteFunction"))
-end
-
-local function looksLikeParryRemoteName(name: string): boolean
-    local low = string.lower(name)
-    if string.find(low, "parry", 1, true) ~= nil
-        or string.find(low, "deflect", 1, true) ~= nil
-        or string.find(low, "block", 1, true) ~= nil
-    then
-        if string.find(low, "effect", 1, true) == nil
-            and string.find(low, "sound", 1, true) == nil
-            and string.find(low, "vfx", 1, true) == nil
-            and string.find(low, "ui", 1, true) == nil
-            and string.find(low, "shop", 1, true) == nil
-            and string.find(low, "skin", 1, true) == nil
-            and string.find(low, "crate", 1, true) == nil
-        then
-            return true
+local function runAtGameIdentity(fn: () -> ())
+    local prevId: number? = nil
+    if getIdentityFn and setIdentityFn then
+        local okId, cur = pcall(getIdentityFn)
+        if okId and type(cur) == "number" and cur ~= 2 then
+            prevId = cur
+            pcall(setIdentityFn, 2)
         end
     end
+    pcall(fn)
+    if prevId ~= nil and setIdentityFn then
+        pcall(setIdentityFn, prevId)
+    end
+end
+
+local function resolveNativeHandlers(now: number)
+    if (now - NativeDispatch.LastResolveAt) < 1.0 then
+        if NativeDispatch.BlockBtn and NativeDispatch.BlockBtn.Parent then
+            return
+        end
+    end
+    NativeDispatch.LastResolveAt = now
+
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local hotbar = pg and pg:FindFirstChild("Hotbar")
+    if hotbar then
+        local blk = hotbar:FindFirstChild("Block")
+        if blk and blk:IsA("GuiButton") then
+            NativeDispatch.BlockBtn = blk
+        end
+        local ab = hotbar:FindFirstChild("Ability")
+        if ab and ab:IsA("GuiButton") then
+            NativeDispatch.AbilityBtn = ab
+        end
+    end
+
+    if not NativeDispatch.BlockBtn or not NativeDispatch.BlockBtn.Parent then
+        for _, tagged in ipairs(CollectionService:GetTagged("BlockButton")) do
+            if tagged.Name == "Block" and tagged:IsA("GuiButton") then
+                NativeDispatch.BlockBtn = tagged
+                break
+            end
+        end
+    end
+
+    -- Resolve direct SwordsController function & controller table for zero-overhead Clash unlocks
+    if hasGetConns then
+        if NativeDispatch.BlockBtn and not NativeDispatch.SwordsBlockFn then
+            local okC, conns = pcall(getconnections, NativeDispatch.BlockBtn.Activated)
+            if okC and type(conns) == "table" then
+                for _, c in ipairs(conns) do
+                    local fn = c.Function
+                    if type(fn) == "function" and type(debug) == "table" and type(debug.info) == "function" then
+                        local src = tostring(debug.info(fn, "s") or "")
+                        if string.find(src, "SwordsController", 1, true) ~= nil then
+                            NativeDispatch.SwordsBlockFn = fn
+                            break
+                        end
+                    end
+                end
+            end
+        end
+
+        if not NativeDispatch.SwordsCtrl and getUpvaluesFn then
+            local remFolder = ReplicatedStorage:FindFirstChild("Remotes")
+            local psRem = remFolder and remFolder:FindFirstChild("ParrySuccess")
+            if psRem and psRem:IsA("RemoteEvent") then
+                local okC, conns = pcall(getconnections, psRem.OnClientEvent)
+                if okC and type(conns) == "table" then
+                    for _, c in ipairs(conns) do
+                        local fn = c.Function
+                        if type(fn) == "function" then
+                            local okU, ups = pcall(getUpvaluesFn, fn)
+                            if okU and type(ups) == "table" then
+                                for _, uv in pairs(ups) do
+                                    if type(uv) == "table" and type(rawget(uv, "OnParrySuccess")) == "function" then
+                                        NativeDispatch.SwordsCtrl = uv
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if NativeDispatch.SwordsCtrl then break end
+                    end
+                end
+            end
+        end
+    end
+end
+resolveNativeHandlers(os.clock())
+
+-- Listen to server ParrySuccess & ParrySuccessAll events for instant 0ms volley unlock & arena clash tracking
+;(function()
+    local remFolder = ReplicatedStorage:FindFirstChild("Remotes")
+    if not remFolder then return end
+
+    local ps = remFolder:FindFirstChild("ParrySuccess")
+    if ps and ps:IsA("RemoteEvent") then
+        Session.Bind(ps.OnClientEvent, function()
+            NativeDispatch.ServerParryConfirmedAt = os.clock()
+        end)
+    end
+
+    local psa = remFolder:FindFirstChild("ParrySuccessAll")
+    if psa and psa:IsA("RemoteEvent") then
+        Session.Bind(psa.OnClientEvent, function()
+            local t = os.clock()
+            table.insert(NativeDispatch.GlobalDeflectTimes, t)
+            while #NativeDispatch.GlobalDeflectTimes > 0 and (t - NativeDispatch.GlobalDeflectTimes[1]) > 0.75 do
+                table.remove(NativeDispatch.GlobalDeflectTimes, 1)
+            end
+        end)
+    end
+
+    local noob = remFolder:FindFirstChild("NoobParryHappened")
+    if noob and noob:IsA("RemoteEvent") then
+        Session.Bind(noob.OnClientEvent, function()
+            NativeDispatch.ServerParryConfirmedAt = os.clock()
+        end)
+    end
+end)()
+
+-- ============================================================================
+-- 4. BLADE BALL MATCH, TARGETING & CURVE SOLVER
+-- ============================================================================
+local BB = {}
+local UseBall2Cached: boolean? = nil
+
+local function isBallV2Enabled(): boolean
+    if UseBall2Cached ~= nil then
+        return UseBall2Cached
+    end
+    local sh = ReplicatedStorage:FindFirstChild("Shared")
+    local ub2 = sh and sh:FindFirstChild("UseBall2")
+    if ub2 and ub2:IsA("ModuleScript") then
+        local ok, fn = pcall(require, ub2)
+        if ok and type(fn) == "function" then
+            local ok2, res = pcall(fn)
+            if ok2 and type(res) == "boolean" then
+                UseBall2Cached = res
+                return res
+            end
+        end
+    end
+    UseBall2Cached = false
     return false
 end
 
-local function scanRemotes()
-    if not isValidRemoteInstance(SpyState.ParryRemote) then
-        SpyState.ParryRemote = nil
-        local bestScore = -1
-        local bestRemote: Instance? = nil
-        local roots: { Instance } = { ReplicatedStorage }
-        pcall(function() table.insert(roots, game:GetService("SocialService")) end)
-        pcall(function() table.insert(roots, game:GetService("AdService")) end)
-
-        for _, root in ipairs(roots) do
-            for _, d in ipairs(root:GetDescendants()) do
-                if d:IsA("RemoteEvent") or d:IsA("UnreliableRemoteEvent") or d:IsA("RemoteFunction") then
-                    local nm = d.Name
-                    local low = string.lower(nm)
-                    if nm == "ParryAttempt" then
-                        bestRemote = d
-                        bestScore = 100
-                        break
-                    elseif nm == "ParryButtonPress" then
-                        if bestScore < 90 then
-                            bestRemote = d
-                            bestScore = 90
-                        end
-                    elseif looksLikeParryRemoteName(nm) then
-                        local sc = 50
-                        if string.find(low, "attempt", 1, true) then sc += 25 end
-                        if string.find(low, "press", 1, true) then sc += 15 end
-                        if d:IsA("RemoteEvent") then sc += 10 end
-                        if sc > bestScore then
-                            bestRemote = d
-                            bestScore = sc
-                        end
-                    elseif not isValidRemoteInstance(SpyState.AbilityRemote) and (
-                        string.find(low, "ability", 1, true) ~= nil
-                        or string.find(low, "useability", 1, true) ~= nil
-                    ) then
-                        if string.find(low, "buy", 1, true) == nil
-                            and string.find(low, "equip", 1, true) == nil
-                            and string.find(low, "upgrade", 1, true) == nil
-                            and string.find(low, "spin", 1, true) == nil
-                        then
-                            SpyState.AbilityRemote = d
-                        end
-                    end
-                end
-            end
-            if bestScore >= 100 then break end
-        end
-        if bestRemote then
-            SpyState.ParryRemote = bestRemote
-            SpyState.ParryMethod = bestRemote:IsA("RemoteFunction") and "InvokeServer" or "FireServer"
-        end
-    end
-end
-scanRemotes()
-
--- Passive read-only remote learner (ZERO OP_NAMECALL inside __namecall; learns exact obfuscated Parry remotes on manual F/click)
-if not SpyState.HookInstalled and type(hookmetamethod) == "function" and type(checkcaller) == "function" and type(getnamecallmethod) == "function" and type(newcclosure) == "function" then
-    SpyState.HookInstalled = true
-    pcall(function()
-        local origNamecall
-        origNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-            if not checkcaller() and typeof(self) == "Instance" then
-                local m = getnamecallmethod()
-                if m == "FireServer" or m == "InvokeServer" then
-                    local nm = self.Name
-                    local low = string.lower(nm)
-                    if string.find(low, "parry", 1, true) ~= nil or string.find(low, "deflect", 1, true) ~= nil then
-                        if string.find(low, "effect", 1, true) == nil
-                            and string.find(low, "sound", 1, true) == nil
-                            and string.find(low, "vfx", 1, true) == nil
-                        then
-                            SpyState.ParryRemote = self
-                            SpyState.ParryMethod = m
-                            local pArgs = table.pack(...)
-                            SpyState.ParryTemplateArgs = pArgs
-                            SpyState.ParryTemplateN = pArgs.n
-                        end
-                    elseif string.find(low, "ability", 1, true) ~= nil and string.find(low, "use", 1, true) ~= nil then
-                        SpyState.AbilityRemote = self
-                        local aArgs = table.pack(...)
-                        SpyState.AbilityArgs = aArgs
-                        SpyState.AbilityN = aArgs.n
-                    elseif ... ~= nil then
-                        local firstArg = select(1, ...)
-                        if type(firstArg) == "number" and select("#", ...) >= 4 then
-                            local secondArg = select(2, ...)
-                            local thirdArg = select(3, ...)
-                            if typeof(secondArg) == "CFrame" and type(thirdArg) == "table" then
-                                SpyState.ParryRemote = self
-                                SpyState.ParryMethod = m
-                                local pArgs = table.pack(...)
-                                SpyState.ParryTemplateArgs = pArgs
-                                SpyState.ParryTemplateN = pArgs.n
-                            end
-                        end
-                    end
-                end
-            end
-            return origNamecall(self, ...)
-        end))
-    end)
-end
-
--- ============================================================================
--- 4. BLADE BALL MATCH, PLAYER & CURVE SOLVER
--- ============================================================================
-local BB = {}
-
-function BB.IsPlayerInAliveMatch(plr: Player): boolean
-    local aliveFolder = Workspace:FindFirstChild("Alive")
-    if aliveFolder then
-        if aliveFolder:FindFirstChild(plr.Name) ~= nil then
-            return true
-        end
-        if plr.Character and plr.Character:IsDescendantOf(aliveFolder) then
-            return true
-        end
+function BB.IsCharacterInAliveFolder(char: Model?): boolean
+    if not char or not char.Parent then
         return false
     end
+    local aliveFolder = Workspace:FindFirstChild("Alive")
+    if aliveFolder then
+        return rawequal(char.Parent, aliveFolder) or char:IsDescendantOf(aliveFolder)
+    end
     local deadFolder = Workspace:FindFirstChild("Dead")
-    if deadFolder and (deadFolder:FindFirstChild(plr.Name) ~= nil or (plr.Character and plr.Character:IsDescendantOf(deadFolder))) then
+    if deadFolder and (rawequal(char.Parent, deadFolder) or char:IsDescendantOf(deadFolder)) then
         return false
     end
     return true
+end
+
+function BB.IsPlayerInAliveMatch(plr: Player): boolean
+    local ch = plr.Character
+    if ch then
+        if LocalPlayer == plr and plr:GetAttribute("LobbyTraining") == true then
+            return true
+        end
+        return BB.IsCharacterInAliveFolder(ch)
+    end
+    local aliveFolder = Workspace:FindFirstChild("Alive")
+    if aliveFolder then
+        return aliveFolder:FindFirstChild(plr.Name) ~= nil
+    end
+    return false
 end
 
 function BB.IsAliveModel(plr: Player, model: Model?): (boolean, Humanoid?, BasePart?)
     if not plr or not plr.Parent or not model or not model.Parent or not model:IsDescendantOf(Workspace) then
         return false, nil, nil
     end
+    if model:GetAttribute("IsDoppelganger") == true then
+        return false, nil, nil
+    end
     local hum = model:FindFirstChildOfClass("Humanoid")
     local root = (model:FindFirstChild("HumanoidRootPart") :: BasePart?)
         or model.PrimaryPart
-        or (model:FindFirstChild("UpperTorso") :: BasePart?)
         or (model:FindFirstChild("Torso") :: BasePart?)
+        or (model:FindFirstChild("UpperTorso") :: BasePart?)
     if not hum or not root or hum.Health <= 0 then
         return false, nil, nil
     end
@@ -446,69 +481,85 @@ function BB.IsAlly(plr: Player): boolean
     return false
 end
 
-function BB.HasBladeBallTargetHighlight(char: Model?): boolean
+-- Strictly distinguishes true incoming Target "Highlight" from "ParryHighlight" (parry on cooldown!)
+function BB.HasTrueTargetHighlight(char: Model?): boolean
     if not char then return false end
-    for _, child in ipairs(char:GetChildren()) do
-        if child:IsA("Highlight") and child.Name ~= "DeltaBB_Chams" and child.Enabled then
-            local fc = child.FillColor
-            local oc = child.OutlineColor
-            if child.Name == "Highlight"
-                or (fc.R > 0.70 and fc.G < 0.28 and fc.B < 0.28)
-                or (oc.R > 0.70 and oc.G < 0.28 and oc.B < 0.28)
-            then
-                return true
-            end
-        end
+    local hl = char:FindFirstChild("Highlight")
+    if hl and hl:IsA("Highlight") and hl.Enabled then
+        return true
     end
     return false
 end
 
-local function isRealBallInstance(inst: Instance): BasePart?
-    local part: BasePart? = nil
-    if inst:IsA("BasePart") then
-        part = inst
-    elseif inst:IsA("Model") then
-        part = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart")
-    end
-    if not part then
-        return nil
-    end
-    local rbAttr = inst:GetAttribute("realBall")
-    if rbAttr == nil and part ~= inst then
-        rbAttr = part:GetAttribute("realBall")
-    end
-    if rbAttr ~= nil then
-        return rbAttr == true and part or nil
-    end
-    local fakeAttr = inst:GetAttribute("Fake") or inst:GetAttribute("fakeBall")
-    if fakeAttr == true then
-        return nil
-    end
-    local nmLow = string.lower(inst.Name)
-    if string.find(nmLow, "fake", 1, true) ~= nil or string.find(nmLow, "trail", 1, true) ~= nil then
-        return nil
-    end
-    return part
+function BB.IsOnParryCooldown(char: Model?): boolean
+    if not char then return false end
+    local ph = char:FindFirstChild("ParryHighlight")
+    return ph ~= nil and ph:IsA("Highlight") and ph.Enabled
 end
 
-function BB.GetActiveBalls(): { { Inst: Instance, Part: BasePart, IsTraining: boolean } }
-    local result: { { Inst: Instance, Part: BasePart, IsTraining: boolean } } = {}
+type ActiveBallEntry = {
+    Inst: Instance,
+    Part: BasePart,
+    VisualPart: BasePart?,
+    IsTraining: boolean,
+}
+
+local function extractBallPart(inst: Instance): BasePart?
+    if inst:IsA("BasePart") then
+        return inst
+    elseif inst:IsA("Model") then
+        return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart")
+    end
+    return nil
+end
+
+function BB.GetActiveBalls(): { ActiveBallEntry }
+    local result: { ActiveBallEntry } = {}
+    local useV2 = isBallV2Enabled()
     local ballsFolder = Workspace:FindFirstChild("Balls")
     if ballsFolder then
-        for _, child in ipairs(ballsFolder:GetChildren()) do
-            local pt = isRealBallInstance(child)
+        local kids = ballsFolder:GetChildren()
+        local visualByName: { [string]: BasePart } = {}
+        if not useV2 then
+            for _, child in ipairs(kids) do
+                if child:GetAttribute("realBall") == false then
+                    local vp = extractBallPart(child)
+                    if vp then
+                        visualByName[child.Name] = vp
+                    end
+                end
+            end
+        end
+        for _, child in ipairs(kids) do
+            local pt = extractBallPart(child)
             if pt then
-                table.insert(result, { Inst = child, Part = pt, IsTraining = false })
+                if useV2 then
+                    table.insert(result, { Inst = child, Part = pt, VisualPart = pt, IsTraining = false })
+                else
+                    local rb = child:GetAttribute("realBall")
+                    if rb == nil and pt ~= child then
+                        rb = pt:GetAttribute("realBall")
+                    end
+                    if rb == true then
+                        table.insert(result, {
+                            Inst = child,
+                            Part = pt,
+                            VisualPart = visualByName[child.Name],
+                            IsTraining = false,
+                        })
+                    end
+                end
             end
         end
     end
+
     if Config.Parry.TrainingBalls then
-        local trFolder = Workspace:FindFirstChild("TrainingBalls") or Workspace:FindFirstChild("Training")
+        local trFolder = Workspace:FindFirstChild("TrainingBalls")
         if trFolder then
             for _, child in ipairs(trFolder:GetChildren()) do
-                local pt = isRealBallInstance(child)
-                if pt then
-                    table.insert(result, { Inst = child, Part = pt, IsTraining = true })
+                local pt = extractBallPart(child)
+                if pt and child:GetAttribute("realBall") ~= false then
+                    table.insert(result, { Inst = child, Part = pt, VisualPart = pt, IsTraining = true })
                 end
             end
         end
@@ -517,6 +568,12 @@ function BB.GetActiveBalls(): { { Inst: Instance, Part: BasePart, IsTraining: bo
 end
 
 function BB.GetBallTargetName(inst: Instance, part: BasePart): string?
+    if isBallV2Enabled() then
+        local cw = inst:FindFirstChild("CollisionWhitelist")
+        if cw and cw:IsA("ObjectValue") and cw.Value then
+            return cw.Value.Name
+        end
+    end
     local tAttr = inst:GetAttribute("target") or inst:GetAttribute("Target")
     if tAttr == nil and part ~= inst then
         tAttr = part:GetAttribute("target") or part:GetAttribute("Target")
@@ -540,16 +597,10 @@ end
 
 function BB.IsBallTargetingPlayer(inst: Instance, part: BasePart, plr: Player, char: Model?): boolean
     local tName = BB.GetBallTargetName(inst, part)
-    if tName then
-        if tName == plr.Name or tName == plr.DisplayName or tName == tostring(plr.UserId) then
-            return true
-        end
-        return false
+    if tName ~= nil then
+        return tName == plr.Name or tName == plr.DisplayName or tName == tostring(plr.UserId)
     end
-    if char and BB.HasBladeBallTargetHighlight(char) then
-        return true
-    end
-    return false
+    return BB.HasTrueTargetHighlight(char)
 end
 
 function BB.GetBallSourceName(inst: Instance, part: BasePart): string?
@@ -563,14 +614,12 @@ function BB.GetBallSourceName(inst: Instance, part: BasePart): string?
     return nil
 end
 
--- Build Curve Aim Enemy & Camera/Screen Payloads
+-- Curve Aim Target & Synchronous CFrame Builder
 local CurrentCurveTarget: Player? = nil
-local lastFlickClock = 0
+local LastCurveCFrame: CFrame? = nil
 
 local function pickCurveTargetEnemy(cam: Camera, myRoot: BasePart): (Player?, BasePart?)
-    local aliveOnly = Config.Visuals.OnlyAlive
     local sel = Config.Curve.TargetSelect
-    local camPos = cam.CFrame.Position
     local vp = cam.ViewportSize
     local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
 
@@ -581,20 +630,21 @@ local function pickCurveTargetEnemy(cam: Camera, myRoot: BasePart): (Player?, Ba
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr == LocalPlayer then continue end
         if Config.Curve.TeamCheck and BB.IsAlly(plr) then continue end
-        if aliveOnly and not BB.IsPlayerInAliveMatch(plr) then continue end
+        if not BB.IsPlayerInAliveMatch(plr) then continue end
         local ch = plr.Character
         local okA, _, rt = BB.IsAliveModel(plr, ch)
         if not okA or not rt then continue end
 
         local dist = (rt.Position - myRoot.Position).Magnitude
-        local score: number
+        local score = dist
         if sel == "Crosshair" then
             local sp, onScr = cam:WorldToViewportPoint(rt.Position)
             score = (onScr and sp.Z > 0.2) and (Vector2.new(sp.X, sp.Y) - center).Magnitude or (4000 + dist)
-        elseif sel == "Farthest" then
-            score = dist
-        else
-            score = dist
+        end
+
+        -- Slight priority bonus against enemies currently on Parry Cooldown (vulnerable!)
+        if sel == "Closest" and BB.IsOnParryCooldown(ch) then
+            score = score * 0.72
         end
 
         if sel == "Farthest" then
@@ -616,34 +666,17 @@ local function pickCurveTargetEnemy(cam: Camera, myRoot: BasePart): (Player?, Ba
     return bestP, bestRoot
 end
 
-local function computeCurveCFrameAndScreenMap(cam: Camera, myRoot: BasePart): (CFrame, { [string]: Vector2 }, Vector2)
-    local vp = cam.ViewportSize
-    local scrCenter = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
-    local targetMap: { [string]: Vector2 } = {}
-
-    for _, plr in ipairs(Players:GetPlayers()) do
-        if plr ~= LocalPlayer and plr.Character then
-            local rt = plr.Character:FindFirstChild("HumanoidRootPart") :: BasePart?
-            if rt then
-                local sp, onScr = cam:WorldToViewportPoint(rt.Position)
-                if sp.Z > 0.1 and onScr then
-                    targetMap[plr.Name] = Vector2.new(sp.X, sp.Y)
-                end
-            end
-        end
-    end
-
+local function computeCurveCFrame(cam: Camera, myRoot: BasePart): CFrame
     if not Config.Curve.Enabled then
-        return cam.CFrame, targetMap, scrCenter
+        return cam.CFrame
     end
-
-    local ePlr, eRoot = pickCurveTargetEnemy(cam, myRoot)
+    local _, eRoot = pickCurveTargetEnemy(cam, myRoot)
     if not eRoot then
-        return cam.CFrame, targetMap, scrCenter
+        return cam.CFrame
     end
 
     local camPos = cam.CFrame.Position
-    local toEnemy = (eRoot.Position - camPos)
+    local toEnemy = eRoot.Position - camPos
     local dist = math.max(toEnemy.Magnitude, 1)
     local fwd = toEnemy / dist
     local right = fwd:Cross(Vector3.new(0, 1, 0))
@@ -659,12 +692,11 @@ local function computeCurveCFrameAndScreenMap(cam: Camera, myRoot: BasePart): (C
 
     local aimVec = fwd * dist + Vector3.new(0, (lift / 60) * dist * 0.35, 0)
     if style == "Smart Curve" then
-        -- Perpendicular outward curve + adaptive vertical elevation at close clashes
-        local sign = ((myRoot.Position.X + eRoot.Position.Z) % 2 >= 1) and 1 or -1
-        local closeFactor = (dist < 28) and 1.35 or 0.75
+        local sign = ((math.floor(os.clock() * 3) + math.floor(eRoot.Position.X)) % 2 == 0) and 1 or -1
+        local closeBoost = (dist < 28) and 1.35 or 0.78
         aimVec = fwd * dist
-            + right * (sign * dist * 0.48 * str * closeFactor)
-            + Vector3.new(0, math.max(lift, 28) * 0.45 * str, 0)
+            + right * (sign * dist * 0.46 * str * closeBoost)
+            + Vector3.new(0, math.max(lift, 26) * 0.45 * str, 0)
     elseif style == "High Up" then
         aimVec = fwd * dist + Vector3.new(0, dist * 0.85 * str + lift, 0)
     elseif style == "Down" then
@@ -681,86 +713,55 @@ local function computeCurveCFrameAndScreenMap(cam: Camera, myRoot: BasePart): (C
         aimVec = (fwd * math.cos(ang) + side * str) * dist
     end
 
-    local aimPoint = camPos + aimVec
-    local curveCF = CFrame.lookAt(camPos, aimPoint)
-
-    local eSp = cam:WorldToViewportPoint(eRoot.Position)
-    local outVec2 = (eSp.Z > 0.1) and Vector2.new(eSp.X, eSp.Y) or scrCenter
-    if ePlr then
-        targetMap[ePlr.Name] = outVec2
-    end
-
-    return curveCF, targetMap, outVec2
+    local cf = CFrame.lookAt(camPos, camPos + aimVec)
+    LastCurveCFrame = cf
+    return cf
 end
 
-local function fireParryAction(cam: Camera, myRoot: BasePart)
-    local m = Config.Parry.Method
-    if not isValidRemoteInstance(SpyState.ParryRemote) then
-        scanRemotes()
+local function fireParryAction(cam: Camera, myRoot: BasePart, isClashSpam: boolean)
+    local now = os.clock()
+    resolveNativeHandlers(now)
+
+    -- Respect character Stunned / DoNotParry / Finisher states just like SwordsController
+    local lpChar = LocalPlayer.Character
+    if Workspace:GetAttribute("PlayingFinisher") == true then
+        return
+    end
+    if lpChar and (lpChar:GetAttribute("Stunned") == true or lpChar:GetAttribute("DoNotParry") == true) then
+        return
     end
 
-    local curveCF, targetMap, aim2D = computeCurveCFrameAndScreenMap(cam, myRoot)
+    local curveOn = Config.Curve.Enabled
+    local curveCF = curveOn and computeCurveCFrame(cam, myRoot) or cam.CFrame
+    local method = Config.Parry.Method
 
-    -- Optional brief Smooth Flick on camera without overwriting later mouse look
-    if Config.Curve.Enabled and Config.Curve.Mode == "Smooth Flick" and (os.clock() - lastFlickClock) > 0.10 then
-        lastFlickClock = os.clock()
+    if method ~= "Keypress" and (NativeDispatch.BlockBtn or NativeDispatch.SwordsBlockFn) then
+        local savedCF = cam.CFrame
+        runAtGameIdentity(function()
+            -- In rapid Clash Spam, silently unlock SwordsController's local v5/v7 gate before firing
+            if isClashSpam and NativeDispatch.SwordsCtrl and (now - NativeDispatch.LastNativeFireAt) < 0.48 then
+                pcall(NativeDispatch.SwordsCtrl.OnParrySuccess, NativeDispatch.SwordsCtrl, true)
+            end
+            if curveOn then
+                cam.CFrame = curveCF
+            end
+            if hasFiresignal and NativeDispatch.BlockBtn then
+                (firesignal :: any)(NativeDispatch.BlockBtn.Activated)
+            elseif NativeDispatch.SwordsBlockFn then
+                (NativeDispatch.SwordsBlockFn :: any)()
+            end
+            if curveOn and Config.Curve.Mode == "Silent Remote" then
+                cam.CFrame = savedCF
+            end
+        end)
+        NativeDispatch.LastNativeFireAt = now
+        return
+    end
+
+    -- Hardware Keypress fallback (F)
+    if curveOn and Config.Curve.Mode == "Smooth Flick" then
         cam.CFrame = curveCF
     end
-
-    local useRemote = (m == "Remote" or (m == "Auto" and isValidRemoteInstance(SpyState.ParryRemote)))
-    if useRemote and isValidRemoteInstance(SpyState.ParryRemote) then
-        local rem: any = SpyState.ParryRemote
-        local nm = rem.Name
-        if nm == "ParryAttempt" or (SpyState.ParryTemplateArgs and SpyState.ParryTemplateN >= 4) then
-            local p1: any = 0.5
-            local p5: any = false
-            if SpyState.ParryTemplateArgs and SpyState.ParryTemplateN >= 4 then
-                if type(SpyState.ParryTemplateArgs[1]) == "number" then p1 = SpyState.ParryTemplateArgs[1] end
-                if type(SpyState.ParryTemplateArgs[5]) == "boolean" then p5 = SpyState.ParryTemplateArgs[5] end
-            end
-            pcall(function()
-                if rem:IsA("RemoteFunction") then
-                    task.spawn(function() pcall(rem.InvokeServer, rem, p1, curveCF, targetMap, aim2D, p5) end)
-                else
-                    rem:FireServer(p1, curveCF, targetMap, aim2D, p5)
-                end
-            end)
-            return
-        elseif SpyState.ParryTemplateArgs and SpyState.ParryTemplateN > 0 then
-            local cloneArgs = {}
-            for i = 1, SpyState.ParryTemplateN do
-                local v = SpyState.ParryTemplateArgs[i]
-                if typeof(v) == "CFrame" then
-                    cloneArgs[i] = curveCF
-                elseif typeof(v) == "Vector2" then
-                    cloneArgs[i] = aim2D
-                elseif type(v) == "table" and i == 3 then
-                    cloneArgs[i] = targetMap
-                else
-                    cloneArgs[i] = v
-                end
-            end
-            pcall(function()
-                if rem:IsA("RemoteFunction") then
-                    task.spawn(function() pcall(rem.InvokeServer, rem, table.unpack(cloneArgs, 1, SpyState.ParryTemplateN)) end)
-                else
-                    rem:FireServer(table.unpack(cloneArgs, 1, SpyState.ParryTemplateN))
-                end
-            end)
-            return
-        else
-            pcall(function()
-                if rem:IsA("RemoteFunction") then
-                    task.spawn(function() pcall(rem.InvokeServer, rem) end)
-                else
-                    rem:FireServer()
-                end
-            end)
-            return
-        end
-    end
-
-    -- Fallback: Real hardware keypress (F) via VirtualInputManager or keypress
     if VirtualInputManager then
         pcall(function()
             VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
@@ -778,6 +779,7 @@ local function fireParryAction(cam: Camera, myRoot: BasePart)
             end
         end)
     end
+    NativeDispatch.LastNativeFireAt = now
 end
 
 local lastAbilityAt = 0
@@ -786,19 +788,27 @@ local function fireAbilityAction()
     if (now - lastAbilityAt) < math.max(Config.Ability.CooldownSec, 0.8) then
         return
     end
+    local lpChar = LocalPlayer.Character
+    if not lpChar or lpChar:GetAttribute("PULSED") == true then
+        return
+    end
     lastAbilityAt = now
+    resolveNativeHandlers(now)
 
-    if isValidRemoteInstance(SpyState.AbilityRemote) then
-        local aRem: any = SpyState.AbilityRemote
-        if SpyState.AbilityArgs and SpyState.AbilityN > 0 then
-            pcall(function()
-                aRem:FireServer(table.unpack(SpyState.AbilityArgs, 1, SpyState.AbilityN))
-            end)
-            return
-        else
-            pcall(function() aRem:FireServer() end)
-            return
-        end
+    if NativeDispatch.AbilityBtn and hasFiresignal then
+        runAtGameIdentity(function()
+            (firesignal :: any)(NativeDispatch.AbilityBtn.Activated)
+        end)
+        return
+    end
+
+    local remFolder = ReplicatedStorage:FindFirstChild("Remotes")
+    local abp = remFolder and remFolder:FindFirstChild("AbilityButtonPress")
+    if abp and abp:IsA("BindableEvent") then
+        runAtGameIdentity(function()
+            abp:Fire()
+        end)
+        return
     end
 
     if VirtualInputManager then
@@ -814,20 +824,23 @@ local function fireAbilityAction()
 end
 
 -- ============================================================================
--- 5. ULTRA-PRECISION BALL KINEMATIC TRACKER, QUADRATIC TTI & CLASH ENGINE
+-- 5. SUB-PACKET DEAD-RECKONING BALL TRACKER & QUADRATIC TTI ENGINE
 -- ============================================================================
 type BallTrack = {
-    LastPos: Vector3,
+    PacketPos: Vector3,
+    PacketTime: number,
+    LivePos: Vector3,
     Vel: Vector3,
-    PrevVel: Vector3,
+    LastAccelVel: Vector3,
+    LastAccelTime: number,
     Accel: Vector3,
     Speed: number,
     ApproachVel: number,
-    LastTime: number,
     LastTargetName: string?,
     LastSourceName: string?,
     ParriedVolley: boolean,
     ParryFiredAt: number,
+    ConfirmedResetStamp: number,
     DeflectHistory: { number },
     CurvedUntil: number,
 }
@@ -851,60 +864,91 @@ local function readSmoothedPingSec(): number
         return 0
     end
     local now = os.clock()
-    if (now - lastPingClk) >= 0.015 then
+    if (now - lastPingClk) >= 0.016 then
         lastPingClk = now
         local okP, rawMs = pcall(function()
             return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
         end)
         if okP and type(rawMs) == "number" and rawMs == rawMs then
-            local c = math.clamp(rawMs, 8, 500)
+            local c = math.clamp(rawMs, 6, 500)
             pingRingIdx = (pingRingIdx % 3) + 1
             pingRing[pingRingIdx] = c
             if pingRingCount < 3 then pingRingCount += 1 end
             local med = (pingRingCount >= 3) and median3(pingRing[1], pingRing[2], pingRing[3]) or c
-            smoothedPingMs = smoothedPingMs + (med - smoothedPingMs) * 0.28
+            smoothedPingMs = smoothedPingMs + (med - smoothedPingMs) * 0.30
         end
     end
-    return math.clamp((smoothedPingMs / 1000) * math.clamp(Config.Parry.PingFactor, 0.2, 1.8), 0.005, 0.42)
+    return math.clamp((smoothedPingMs / 1000) * math.clamp(Config.Parry.PingFactor, 0.2, 1.8), 0.004, 0.42)
 end
 
-local function sampleBallKinematics(inst: Instance, part: BasePart, targetPos: Vector3, now: number): BallTrack
-    local pos = part.Position
-    local rawAsmVel = part.AssemblyLinearVelocity
-    local zObj = inst:FindFirstChild("zoomies") or part:FindFirstChild("zoomies")
-    if zObj then
-        if zObj:IsA("BodyVelocity") then
-            rawAsmVel = zObj.Velocity
-        elseif zObj:IsA("LinearVelocity") then
-            rawAsmVel = zObj.VectorVelocity
-        elseif zObj:IsA("Vector3Value") then
-            rawAsmVel = zObj.Value
-        end
+local function readAuthoritativeWorldVelocity(inst: Instance, part: BasePart): Vector3
+    if inst:GetAttribute("IsInTimeHoleAOE") == true then
+        return Vector3.zero
     end
-    if rawAsmVel.X ~= rawAsmVel.X or rawAsmVel.Magnitude > 2500 then
-        rawAsmVel = Vector3.zero
+    local asmVel = part.AssemblyLinearVelocity
+    if asmVel.X ~= asmVel.X or asmVel.Magnitude > 3200 then
+        asmVel = Vector3.zero
     end
 
+    local zObj = inst:FindFirstChild("zoomies") or part:FindFirstChild("zoomies")
+    local zWorld: Vector3? = nil
+    if zObj then
+        if zObj:IsA("LinearVelocity") and zObj.Enabled then
+            local vv = zObj.VectorVelocity
+            if zObj.RelativeTo == Enum.ActuatorRelativeTo.Attachment0 and zObj.Attachment0 then
+                zWorld = zObj.Attachment0.WorldCFrame:VectorToWorldSpace(vv)
+            else
+                zWorld = vv
+            end
+        elseif zObj:IsA("BodyVelocity") then
+            zWorld = zObj.Velocity
+        elseif zObj:IsA("Vector3Value") then
+            zWorld = zObj.Value
+        end
+    end
+
+    if zWorld and (zWorld.X ~= zWorld.X or zWorld.Magnitude > 3200) then
+        zWorld = nil
+    end
+
+    if zWorld and zWorld.Magnitude > 1.5 then
+        if asmVel.Magnitude > 1.5 and zWorld:Dot(asmVel) > 0 then
+            -- Preserve zoomies' authoritative speed magnitude while blending directional smoothness
+            local dir = (zWorld * 0.68 + asmVel * 0.32)
+            if dir.Magnitude > 0.01 then
+                return dir.Unit * zWorld.Magnitude
+            end
+        end
+        return zWorld
+    end
+    return asmVel
+end
+
+local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vector3, now: number): BallTrack
+    local rawPos = part.Position
+    local trueVel = readAuthoritativeWorldVelocity(inst, part)
     local curTarget = BB.GetBallTargetName(inst, part)
     local curSource = BB.GetBallSourceName(inst, part)
 
     local rec = BallTracks[inst]
     if not rec then
-        local sp = rawAsmVel.Magnitude
-        local toPlayer = targetPos - pos
-        local d = math.max(toPlayer.Magnitude, 0.01)
+        local toMe = myPos - rawPos
+        local d = math.max(toMe.Magnitude, 0.01)
         rec = {
-            LastPos = pos,
-            Vel = rawAsmVel,
-            PrevVel = rawAsmVel,
+            PacketPos = rawPos,
+            PacketTime = now,
+            LivePos = rawPos,
+            Vel = trueVel,
+            LastAccelVel = trueVel,
+            LastAccelTime = now,
             Accel = Vector3.zero,
-            Speed = sp,
-            ApproachVel = rawAsmVel:Dot(toPlayer / d),
-            LastTime = now,
+            Speed = trueVel.Magnitude,
+            ApproachVel = trueVel:Dot(toMe / d),
             LastTargetName = curTarget,
             LastSourceName = curSource,
             ParriedVolley = false,
             ParryFiredAt = -10,
+            ConfirmedResetStamp = NativeDispatch.ServerParryConfirmedAt,
             DeflectHistory = {},
             CurvedUntil = 0,
         }
@@ -912,111 +956,93 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, targetPos: V
         return rec
     end
 
-    local dt = now - rec.LastTime
-    if dt <= 0.0025 then
-        local toPlayerFast = targetPos - pos
-        local dFast = math.max(toPlayerFast.Magnitude, 0.01)
-        rec.ApproachVel = rec.Vel:Dot(toPlayerFast / dFast)
-        return rec
-    end
-
-    -- Detect target/source flip cleanly to reset volley lock & track clash rate
+    -- Detect target / source deflect change
     if curTarget ~= rec.LastTargetName or curSource ~= rec.LastSourceName then
         table.insert(rec.DeflectHistory, now)
-        while #rec.DeflectHistory > 0 and (now - rec.DeflectHistory[1]) > 0.85 do
+        while #rec.DeflectHistory > 0 and (now - rec.DeflectHistory[1]) > 0.80 do
             table.remove(rec.DeflectHistory, 1)
         end
         if curTarget ~= LocalPlayer.Name and curTarget ~= LocalPlayer.DisplayName then
             rec.ParriedVolley = false
         elseif curSource ~= rec.LastSourceName then
-            -- Re-targeted directly back onto us from a new deflect!
             rec.ParriedVolley = false
         end
-        -- Track fresh deflect/curve window right as ball leaves hitter
-        local toUnit = (targetPos - pos)
-        local dMag = toUnit.Magnitude
-        if dMag > 0.5 and rawAsmVel.Magnitude > 8 then
-            local dot = rawAsmVel.Unit:Dot(toUnit / dMag)
+
+        rec.Accel = Vector3.zero
+        rec.LastAccelVel = trueVel
+        rec.LastAccelTime = now
+
+        local toMe = myPos - rawPos
+        if toMe.Magnitude > 0.5 and trueVel.Magnitude > 8 then
+            local dot = trueVel.Unit:Dot(toMe.Unit)
             if dot < 0.72 then
-                rec.CurvedUntil = now + 0.14
+                rec.CurvedUntil = now + 0.13
             end
         end
         rec.LastTargetName = curTarget
         rec.LastSourceName = curSource
     end
 
-    while #rec.DeflectHistory > 0 and (now - rec.DeflectHistory[1]) > 0.85 do
+    while #rec.DeflectHistory > 0 and (now - rec.DeflectHistory[1]) > 0.80 do
         table.remove(rec.DeflectHistory, 1)
     end
 
-    local disp = pos - rec.LastPos
-    if disp.Magnitude > 450 or dt > 0.25 then
-        rec.LastPos = pos
-        rec.Vel = rawAsmVel
-        rec.PrevVel = rawAsmVel
-        rec.Accel = Vector3.zero
-        rec.Speed = rawAsmVel.Magnitude
-        rec.LastTime = now
-        return rec
+    -- Track exact replication packet arrivals so inter-packet frames extrapolate smoothly at 240Hz
+    if (rawPos - rec.PacketPos).Magnitude > 0.025 then
+        rec.PacketPos = rawPos
+        rec.PacketTime = now
     end
 
-    local fdVel = disp / dt
-    local measuredVel: Vector3
-    if rawAsmVel.Magnitude > 2 and fdVel.Magnitude > 2 then
-        measuredVel = rawAsmVel * 0.72 + fdVel * 0.28
-    elseif rawAsmVel.Magnitude >= fdVel.Magnitude then
-        measuredVel = rawAsmVel
-    else
-        measuredVel = fdVel
-    end
-
-    local dotPrev = (measuredVel.Magnitude > 3 and rec.Vel.Magnitude > 3)
-        and measuredVel.Unit:Dot(rec.Vel.Unit)
+    local dotPrev = (trueVel.Magnitude > 3 and rec.Vel.Magnitude > 3)
+        and trueVel.Unit:Dot(rec.Vel.Unit)
         or 1
-    local velAlpha = (dotPrev < 0.55) and 0.92 or math.clamp(dt * 34, 0.35, 0.94)
-    local nextVel = rec.Vel:Lerp(measuredVel, velAlpha)
+    local nextVel = (dotPrev < 0.65) and trueVel or rec.Vel:Lerp(trueVel, 0.78)
 
-    local rawAccel = (nextVel - rec.PrevVel) / math.max(dt, 0.008)
-    if rawAccel.Magnitude > 1400 then
-        rawAccel = rawAccel.Unit * 1400
-    end
-    if dotPrev < 0.55 then
-        rec.Accel = Vector3.zero
-    else
-        rec.Accel = rec.Accel:Lerp(rawAccel, math.clamp(dt * 12, 0.14, 0.45))
+    -- Compute acceleration strictly from authoritative velocity history (immune to packet position steps!)
+    local accDt = now - rec.LastAccelTime
+    if accDt >= 0.028 then
+        if dotPrev < 0.60 then
+            rec.Accel = Vector3.zero
+        else
+            local rawAcc = (nextVel - rec.LastAccelVel) / accDt
+            if rawAcc.Magnitude > 950 then
+                rawAcc = rawAcc.Unit * 950
+            end
+            rec.Accel = rec.Accel:Lerp(rawAcc, 0.35)
+        end
+        rec.LastAccelVel = nextVel
+        rec.LastAccelTime = now
     end
 
-    local toPlayer = targetPos - pos
+    -- Sub-packet dead-reckoning bridges the 50-65ms server replication gap cleanly
+    local staleDt = math.clamp(now - rec.PacketTime, 0, 0.068)
+    local livePos = rawPos + nextVel * staleDt
+
+    local toPlayer = myPos - livePos
     local d = math.max(toPlayer.Magnitude, 0.01)
-    local toUnit = toPlayer / d
 
-    rec.LastPos = pos
-    rec.PrevVel = nextVel
+    rec.LivePos = livePos
     rec.Vel = nextVel
     rec.Speed = nextVel.Magnitude
-    rec.ApproachVel = nextVel:Dot(toUnit)
-    rec.LastTime = now
+    rec.ApproachVel = nextVel:Dot(toPlayer / d)
     return rec
 end
 
--- Exact quadratic Time-to-Impact along radial approach (handles accelerating / speeding-up balls)
 local function solveQuadraticTTI(distance: number, approachVel: number, approachAccel: number): number
     local d = math.max(distance, 0)
-    if d <= 0.1 then
+    if d <= 0.08 then
         return 0
     end
     if approachVel <= 1 and approachAccel <= 1 then
         return math.huge
     end
     local v = math.max(approachVel, 0)
-    local a = Config.Parry.AccelCurve and math.clamp(approachAccel, -400, 950) or 0
+    local a = Config.Parry.AccelCurve and math.clamp(approachAccel, -320, 850) or 0
     if math.abs(a) < 8 then
-        if v <= 1 then return math.huge end
-        return d / v
+        return (v > 1) and (d / v) or math.huge
     end
-    -- 0.5 * a * t^2 + v * t - d = 0
     local halfA = 0.5 * a
-    local disc = v * v - 4 * halfA * (-d)
+    local disc = v * v + 4 * halfA * d
     if disc < 0 then
         return (v > 1) and (d / v) or math.huge
     end
@@ -1033,14 +1059,13 @@ local function solveQuadraticTTI(distance: number, approachVel: number, approach
     return (v > 1) and (d / v) or math.huge
 end
 
--- Nearest alive enemy player distance for Clash / Spam detection
 local function getNearestAliveEnemyDistance(myRoot: BasePart): (number, Player?)
-    local aliveOnly = Config.Parry.LobbyCheck
     local minDist = math.huge
     local minPlr: Player? = nil
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr == LocalPlayer then continue end
-        if aliveOnly and not BB.IsPlayerInAliveMatch(plr) then continue end
+        if Config.Curve.TeamCheck and BB.IsAlly(plr) then continue end
+        if Config.Parry.LobbyCheck and not BB.IsPlayerInAliveMatch(plr) then continue end
         local ch = plr.Character
         local okA, _, rt = BB.IsAliveModel(plr, ch)
         if okA and rt then
@@ -1055,16 +1080,22 @@ local function getNearestAliveEnemyDistance(myRoot: BasePart): (number, Player?)
 end
 
 -- ============================================================================
--- 6. 3D PARRY VISUALIZER RING & BALL TRAJECTORY TELEMETRY
+-- 6. DRAWING PRIMITIVES, SMOOTH RING VISUALIZER & TELEMETRY
 -- ============================================================================
 local HasDrawing = (type(Drawing) == "table" and type(Drawing.new) == "function")
 local DrawingOpaqueIsZero = false
+local CleanFont: any = nil
 if HasDrawing then
     pcall(function()
         local probe = Drawing.new("Line")
         if probe then
             DrawingOpaqueIsZero = (probe.Transparency < 0.5)
             probe:Remove()
+        end
+    end)
+    pcall(function()
+        if type(Drawing.Fonts) == "table" then
+            CleanFont = Drawing.Fonts.Plex or Drawing.Fonts.UI or Drawing.Fonts.System
         end
     end)
 end
@@ -1081,6 +1112,9 @@ local function newDraw(kind: string, props: { [string]: any }): any
     if not HasDrawing then return nil end
     local ok, obj = pcall(Drawing.new, kind)
     if not ok or not obj then return nil end
+    if kind == "Text" and CleanFont ~= nil then
+        pcall(function() obj.Font = CleanFont end)
+    end
     for k, v in pairs(props) do
         pcall(function() obj[k] = v end)
     end
@@ -1088,6 +1122,8 @@ local function newDraw(kind: string, props: { [string]: any }): any
 end
 
 local RingPool: { any } = {}
+local displayRingRadius = 14.5
+
 local function ensureRingLines(count: number)
     if #RingPool == count then return end
     for _, ln in ipairs(RingPool) do
@@ -1098,7 +1134,7 @@ local function ensureRingLines(count: number)
         local ln = newDraw("Line", {
             Visible = false,
             Thickness = 1.6,
-            Transparency = drawTrans(0.85),
+            Transparency = drawTrans(0.82),
             Color = Color3.fromRGB(56, 189, 248),
             ZIndex = 2,
         })
@@ -1106,10 +1142,10 @@ local function ensureRingLines(count: number)
     end
 end
 
-local BallTrajLine = newDraw("Line", { Visible = false, Thickness = 2.0, Transparency = drawTrans(0.9), Color = Color3.fromRGB(56, 189, 248), ZIndex = 4 })
-local BallImpDot = newDraw("Circle", { Visible = false, Radius = 4.5, Filled = true, Thickness = 1, Transparency = drawTrans(0.95), Color = Color3.fromRGB(250, 204, 21), ZIndex = 5 })
-local BallInfoTxt = newDraw("Text", { Visible = false, Size = 13, Center = true, Outline = true, OutlineColor = Color3.fromRGB(0, 0, 0), Color = Color3.fromRGB(241, 245, 249), ZIndex = 6 })
-local CurveLineDraw = newDraw("Line", { Visible = false, Thickness = 1.4, Transparency = drawTrans(0.8), Color = Color3.fromRGB(168, 85, 247), ZIndex = 3 })
+local BallTrajLine = newDraw("Line", { Visible = false, Thickness = 1.8, Transparency = drawTrans(0.88), Color = Color3.fromRGB(56, 189, 248), ZIndex = 4 })
+local BallImpDot = newDraw("Circle", { Visible = false, Radius = 4.0, Filled = true, Thickness = 1, Transparency = drawTrans(0.92), Color = Color3.fromRGB(250, 204, 21), ZIndex = 5 })
+local BallInfoTxt = newDraw("Text", { Visible = false, Size = 12, Center = true, Outline = true, OutlineColor = Color3.fromRGB(6, 8, 12), Color = Color3.fromRGB(241, 245, 249), ZIndex = 6 })
+local CurveLineDraw = newDraw("Line", { Visible = false, Thickness = 1.3, Transparency = drawTrans(0.72), Color = Color3.fromRGB(168, 85, 247), ZIndex = 3 })
 
 -- ============================================================================
 -- 7. COMPACT OBSIDIAN TACTICAL UI (472 x 396 px)
@@ -1124,10 +1160,12 @@ local THEME = {
     AccentGlow = Color3.fromRGB(34, 211, 238),
     TextPrimary = Color3.fromRGB(241, 245, 249),
     TextMuted = Color3.fromRGB(148, 163, 184),
+    EspNeutral = Color3.fromRGB(214, 226, 240),
+    EspSubText = Color3.fromRGB(168, 182, 200),
     Success = Color3.fromRGB(52, 211, 153),
-    Danger = Color3.fromRGB(239, 68, 68),
-    Warn = Color3.fromRGB(250, 204, 21),
-    SafeColor = Color3.fromRGB(56, 189, 248),
+    Danger = Color3.fromRGB(248, 113, 113),
+    Warn = Color3.fromRGB(251, 191, 36),
+    OutlineDark = Color3.fromRGB(6, 8, 12),
 }
 
 local ScreenGui = Instance.new("ScreenGui")
@@ -1209,10 +1247,9 @@ TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 12
 TitleLbl.TextColor3 = THEME.TextPrimary
 TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
-TitleLbl.Text = "DELTA · Blade Ball v1.0"
+TitleLbl.Text = "DELTA · Blade Ball v1.1"
 TitleLbl.Parent = Header
 
--- 3 Header Tab Pills (Parry | Curve | Visuals)
 local TabHolder = Instance.new("Frame")
 TabHolder.Position = UDim2.fromOffset(180, 6)
 TabHolder.Size = UDim2.fromOffset(168, 26)
@@ -1245,7 +1282,6 @@ MinBtn.AutoButtonColor = false
 MinBtn.Parent = Header
 addCorner(MinBtn, 5)
 
--- Smooth Dragging on Header
 ;(function()
     local dragging, dragStart, winStart = false, Vector2.zero, MainWin.Position
     Session.Bind(Header.InputBegan, function(inp: InputObject)
@@ -1268,7 +1304,6 @@ addCorner(MinBtn, 5)
     end)
 end)()
 
--- Mini Status Footer Bar (24px)
 local FooterBar = Instance.new("Frame")
 FooterBar.Position = UDim2.new(0, 0, 1, -24)
 FooterBar.Size = UDim2.new(1, 0, 0, 24)
@@ -1599,7 +1634,6 @@ local function addKeybind(parent: Instance, label: string, getFn: () -> BindValu
     end)
 end
 
--- Create 3 Compact Pages: Parry | Curve | Visuals
 local ParryPage = Instance.new("Frame")
 ParryPage.BackgroundTransparency = 1
 ParryPage.Size = UDim2.fromScale(1, 1)
@@ -1657,10 +1691,10 @@ Session.Bind(TabParryBtn.MouseButton1Click, function() selectTab("Parry") end)
 Session.Bind(TabCurveBtn.MouseButton1Click, function() selectTab("Curve") end)
 Session.Bind(TabVisBtn.MouseButton1Click, function() selectTab("Visuals") end)
 
--- Populate Tab 1: PARRY (Auto Parry Core + Precision Physics)
+-- Populate Tab 1: PARRY
 local parryLeft = makeColumnCard(ParryPage, 0, "Auto Parry & Clash")
 addToggle(parryLeft, "Auto Parry", function() return Config.Parry.Enabled end, function(v) Config.Parry.Enabled = v end)
-addCycle(parryLeft, "Method", { "Auto", "Remote", "Keypress" }, function() return Config.Parry.Method end, function(v) Config.Parry.Method = v end)
+addCycle(parryLeft, "Method", { "Auto", "Native", "Keypress" }, function() return Config.Parry.Method end, function(v) Config.Parry.Method = v end)
 addCycle(parryLeft, "Mode", { "Always", "Hold", "Toggle" }, function() return Config.Parry.Mode end, function(v) Config.Parry.Mode = v end)
 addKeybind(parryLeft, "Parry Key", function() return Config.Parry.Key end, function(k) Config.Parry.Key = k end)
 addToggle(parryLeft, "Auto Spam / Clash", function() return Config.Parry.AutoSpam end, function(v) Config.Parry.AutoSpam = v end)
@@ -1674,14 +1708,14 @@ addToggle(parryLeft, "Close Failsafe", function() return Config.Parry.EmergencyF
 local parryRight = makeColumnCard(ParryPage, 0.5, "Precision Timing")
 addToggle(parryRight, "Ping Compensation", function() return Config.Parry.PingComp end, function(v) Config.Parry.PingComp = v end)
 addToggle(parryRight, "Accel + Curve Math", function() return Config.Parry.AccelCurve end, function(v) Config.Parry.AccelCurve = v end)
-addSlider(parryRight, "Timing Offset", -60, 80, 2, "%+dms", function() return Config.Parry.TimingOffsetMs end, function(v) Config.Parry.TimingOffsetMs = v end)
-addSlider(parryRight, "Trigger Window", 0.08, 0.38, 0.01, "%.2fs", function() return Config.Parry.TriggerWindowSec end, function(v) Config.Parry.TriggerWindowSec = v end)
+addSlider(parryRight, "Timing Offset", -60, 80, 1, "%+dms", function() return Config.Parry.TimingOffsetMs end, function(v) Config.Parry.TimingOffsetMs = v end)
+addSlider(parryRight, "Trigger Window", 0.06, 0.36, 0.01, "%.2fs", function() return Config.Parry.TriggerWindowSec end, function(v) Config.Parry.TriggerWindowSec = v end)
 addSlider(parryRight, "Ping Scale", 0.50, 1.40, 0.05, "%.2fx", function() return Config.Parry.PingFactor end, function(v) Config.Parry.PingFactor = v end)
-addSlider(parryRight, "Curve Threshold", 0.20, 0.95, 0.05, "%.2f", function() return Config.Parry.CurveSensitivity end, function(v) Config.Parry.CurveSensitivity = v end)
+addSlider(parryRight, "Curve Threshold", 0.20, 0.95, 0.02, "%.2f", function() return Config.Parry.CurveSensitivity end, function(v) Config.Parry.CurveSensitivity = v end)
 addSlider(parryRight, "Clash Distance", 10, 45, 1, "%dm", function() return Config.Parry.SpamDistance end, function(v) Config.Parry.SpamDistance = v end)
 addSlider(parryRight, "Spam Rate", 15, 60, 1, "%d Hz", function() return Config.Parry.SpamRateHz end, function(v) Config.Parry.SpamRateHz = v end)
 
--- Populate Tab 2: CURVE (Direction Aim + Ability & Movement)
+-- Populate Tab 2: CURVE
 local curveLeft = makeColumnCard(CurvePage, 0, "Aim & Curve Control")
 addToggle(curveLeft, "Auto Curve / Aim", function() return Config.Curve.Enabled end, function(v) Config.Curve.Enabled = v end)
 addCycle(curveLeft, "Curve Style", { "Smart Curve", "Straight", "High Up", "Down", "Left", "Right", "Backwards", "Random" }, function() return Config.Curve.Style end, function(v) Config.Curve.Style = v end)
@@ -1699,7 +1733,7 @@ addToggle(curveRight, "Follow Ball", function() return Config.Ability.FollowBall
 addSlider(curveRight, "Follow Spacing", 12, 55, 1, "%dm", function() return Config.Ability.FollowDistance end, function(v) Config.Ability.FollowDistance = v end)
 addToggle(curveRight, "Anti-AFK", function() return Config.Ability.AntiAFK end, function(v) Config.Ability.AntiAFK = v end)
 
--- Populate Tab 3: VISUALS (Visualizer Ring + Ball Trajectory + Player ESP)
+-- Populate Tab 3: VISUALS
 local visLeft = makeColumnCard(VisualsPage, 0, "Visualizer & Ball")
 addToggle(visLeft, "Parry Range Ring", function() return Config.Visuals.ParryVisualizer end, function(v) Config.Visuals.ParryVisualizer = v end)
 addSlider(visLeft, "Ring Smoothness", 24, 72, 4, "%d seg", function() return Config.Visuals.RingSegments end, function(v) Config.Visuals.RingSegments = v end)
@@ -1708,12 +1742,13 @@ addToggle(visLeft, "Ball Speed / TTI", function() return Config.Visuals.BallTele
 addToggle(visLeft, "Curve Target Line", function() return Config.Visuals.CurveLine end, function(v) Config.Visuals.CurveLine = v end)
 addToggle(visLeft, "Hide Parry FX", function() return Config.Visuals.HideParryFX end, function(v) Config.Visuals.HideParryFX = v end)
 
-local visRight = makeColumnCard(VisualsPage, 0.5, "Player ESP & Menu")
+local visRight = makeColumnCard(VisualsPage, 0.5, "Clean Player ESP")
 addToggle(visRight, "Player ESP", function() return Config.Visuals.EspEnabled end, function(v) Config.Visuals.EspEnabled = v end)
 addCycle(visRight, "Box Style", { "Corner", "2D", "Off" }, function() return Config.Visuals.Box end, function(v) Config.Visuals.Box = v end)
 addToggle(visRight, "Chams Highlights", function() return Config.Visuals.Highlights end, function(v) Config.Visuals.Highlights = v end)
 addToggle(visRight, "Name & Target", function() return Config.Visuals.NameTag end, function(v) Config.Visuals.NameTag = v end)
 addToggle(visRight, "Distance (m)", function() return Config.Visuals.Distance end, function(v) Config.Visuals.Distance = v end)
+addToggle(visRight, "Ability & CD Tag", function() return Config.Visuals.AbilityTag end, function(v) Config.Visuals.AbilityTag = v end)
 addToggle(visRight, "Tracers", function() return Config.Visuals.Tracers end, function(v) Config.Visuals.Tracers = v end)
 addToggle(visRight, "Offscreen Arrows", function() return Config.Visuals.Arrows end, function(v) Config.Visuals.Arrows = v end)
 addToggle(visRight, "Only Alive Players", function() return Config.Visuals.OnlyAlive end, function(v) Config.Visuals.OnlyAlive = v end)
@@ -1732,7 +1767,6 @@ addCorner(UnloadBtn, 5)
 addStroke(UnloadBtn, Color3.fromRGB(153, 27, 27), 1, 0.2)
 Session.Bind(UnloadBtn.MouseButton1Click, function() Session.Stop() end)
 
--- Menu Toggle
 local MenuVisible = true
 local function setMenuVisible(vis: boolean)
     MenuVisible = vis
@@ -1741,36 +1775,51 @@ end
 Session.Bind(MinBtn.MouseButton1Click, function() setMenuVisible(false) end)
 
 -- ============================================================================
--- 8. PLAYER ESP DRAWING POOL
+-- 8. STABILIZED, PIXEL-SNAPPED CLEAN PLAYER ESP POOL
 -- ============================================================================
 type EspEntry = {
     Draw: { [string]: any },
     Highlight: Highlight?,
+    SmX: number?,
+    SmY: number?,
+    SmW: number?,
+    SmH: number?,
 }
 local PlayerEsp: { [Player]: EspEntry } = {}
 
 local function ensurePlayerEsp(plr: Player)
     if plr == LocalPlayer or PlayerEsp[plr] then return end
     local d: { [string]: any } = {
-        BoxOut = newDraw("Square", { Visible = false, Filled = false, Thickness = 3, Color = Color3.fromRGB(6, 8, 12), Transparency = drawTrans(0.85), ZIndex = 1 }),
-        Box = newDraw("Square", { Visible = false, Filled = false, Thickness = 1.4, Transparency = drawTrans(0.95), ZIndex = 2 }),
-        Name = newDraw("Text", { Visible = false, Size = 13, Center = true, Outline = true, OutlineColor = Color3.fromRGB(0, 0, 0), ZIndex = 3 }),
-        Bottom = newDraw("Text", { Visible = false, Size = 12, Center = true, Outline = true, OutlineColor = Color3.fromRGB(0, 0, 0), ZIndex = 3 }),
-        Tracer = newDraw("Line", { Visible = false, Thickness = 1.2, Transparency = drawTrans(0.75), ZIndex = 2 }),
-        Arrow = newDraw("Triangle", { Visible = false, Filled = true, Thickness = 1, Transparency = drawTrans(0.92), ZIndex = 4 }),
+        BoxOut = newDraw("Square", { Visible = false, Filled = false, Thickness = 2.6, Color = THEME.OutlineDark, Transparency = drawTrans(0.75), ZIndex = 1 }),
+        Box = newDraw("Square", { Visible = false, Filled = false, Thickness = 1.2, Transparency = drawTrans(0.92), ZIndex = 2 }),
+        Name = newDraw("Text", { Visible = false, Size = 13, Center = true, Outline = true, OutlineColor = THEME.OutlineDark, Transparency = drawTrans(0.96), ZIndex = 3 }),
+        Bottom = newDraw("Text", { Visible = false, Size = 11, Center = true, Outline = true, OutlineColor = THEME.OutlineDark, Transparency = drawTrans(0.90), ZIndex = 3 }),
+        Tracer = newDraw("Line", { Visible = false, Thickness = 1.1, Transparency = drawTrans(0.65), ZIndex = 2 }),
+        Arrow = newDraw("Triangle", { Visible = false, Filled = true, Thickness = 1, Transparency = drawTrans(0.80), ZIndex = 4 }),
     }
     for i = 1, 8 do
-        d["C" .. i] = newDraw("Line", { Visible = false, Thickness = 1.8, Transparency = drawTrans(0.95), ZIndex = 2 })
+        d["CO" .. i] = newDraw("Line", { Visible = false, Thickness = 3.0, Color = THEME.OutlineDark, Transparency = drawTrans(0.72), ZIndex = 1 })
+        d["C" .. i] = newDraw("Line", { Visible = false, Thickness = 1.4, Transparency = drawTrans(0.94), ZIndex = 2 })
     end
-    PlayerEsp[plr] = { Draw = d, Highlight = nil }
+    PlayerEsp[plr] = {
+        Draw = d,
+        Highlight = nil,
+        SmX = nil,
+        SmY = nil,
+        SmW = nil,
+        SmH = nil,
+    }
 end
 
 local function hideEspEntry(e: EspEntry, keepChams: boolean)
     for _, obj in pairs(e.Draw) do
         if obj then pcall(function() obj.Visible = false end) end
     end
-    if not keepChams and e.Highlight then
-        e.Highlight.Enabled = false
+    if not keepChams then
+        e.SmX, e.SmY, e.SmW, e.SmH = nil, nil, nil, nil
+        if e.Highlight then
+            e.Highlight.Enabled = false
+        end
     end
 end
 
@@ -1789,7 +1838,7 @@ Session.Bind(Players.PlayerRemoving, function(plr: Player)
 end)
 
 -- ============================================================================
--- 9. INPUT HANDLING, ANTI-AFK & REAL-TIME PARRY / RENDER LOOP
+-- 9. INPUT HANDLING, SUB-FRAME PARRY LOOP & POST-CAMERA STABLE ESP
 -- ============================================================================
 Session.Bind(UserInputService.InputBegan, function(inp: InputObject, gp: boolean)
     local code: BindValue = (inp.KeyCode ~= Enum.KeyCode.Unknown) and inp.KeyCode or inp.UserInputType
@@ -1805,14 +1854,14 @@ Session.Bind(UserInputService.InputBegan, function(inp: InputObject, gp: boolean
         p.Refresh()
         return
     end
-    if gp or UserInputService:GetFocusedTextBox() ~= nil then return end
+    if UserInputService:GetFocusedTextBox() ~= nil then return end
     KeyHoldStates[code] = true
 
-    if code == Config.Settings.MenuKey then
+    if not gp and code == Config.Settings.MenuKey then
         setMenuVisible(not MenuVisible)
         return
     end
-    if code ~= Enum.KeyCode.Unknown and code == Config.Parry.Key and Config.Parry.Mode == "Toggle" then
+    if not gp and code ~= Enum.KeyCode.Unknown and code == Config.Parry.Key and Config.Parry.Mode == "Toggle" then
         ToggleStates.Parry = not (ToggleStates.Parry ~= false)
     end
     if code ~= Enum.KeyCode.Unknown and code == Config.Parry.SpamKey then
@@ -1828,7 +1877,6 @@ Session.Bind(UserInputService.InputEnded, function(inp: InputObject)
     end
 end)
 
--- Anti-AFK idle guard
 Session.Bind(LocalPlayer.Idled, function()
     if Config.Ability.AntiAFK then
         pcall(function()
@@ -1839,7 +1887,6 @@ Session.Bind(LocalPlayer.Idled, function()
     end
 end)
 
--- Suppress heavy parry VFX sparks when requested
 Session.Bind(Workspace.DescendantAdded, function(d: Instance)
     if Config.Visuals.HideParryFX and (d:IsA("ParticleEmitter") or d:IsA("Trail")) then
         local nmLow = string.lower(d.Name)
@@ -1857,10 +1904,11 @@ local activeBallTargetNames: { [string]: boolean } = {}
 local FrameState = {
     PrimaryBall = nil :: Instance?,
     PrimaryPart = nil :: BasePart?,
+    PrimaryVisualPart = nil :: BasePart?,
     PrimaryTrack = nil :: BallTrack?,
     PrimaryDist = math.huge,
     PrimaryTTI = math.huge,
-    PrimaryReqRadius = 14,
+    PrimaryReqRadius = 14.5,
     PrimaryTargeted = false,
     ParryActive = false,
     InMatch = true,
@@ -1884,7 +1932,6 @@ local function stepParryCombat()
     local balls = BB.GetActiveBalls()
     table.clear(activeBallTargetNames)
 
-    -- Clean stale BallTracks
     for inst in pairs(BallTracks) do
         if not inst.Parent then
             BallTracks[inst] = nil
@@ -1893,10 +1940,11 @@ local function stepParryCombat()
 
     local primaryBall: Instance? = nil
     local primaryPart: BasePart? = nil
+    local primaryVisPart: BasePart? = nil
     local primaryTrack: BallTrack? = nil
     local primaryDist = math.huge
     local primaryTTI = math.huge
-    local primaryReqRadius = 14
+    local primaryReqRadius = 14.5
     local primaryTargeted = false
 
     local nearestEnemyDist = math.huge
@@ -1904,22 +1952,35 @@ local function stepParryCombat()
         nearestEnemyDist = getNearestAliveEnemyDistance(lpRoot)
     end
 
+    while #NativeDispatch.GlobalDeflectTimes > 0 and (now - NativeDispatch.GlobalDeflectTimes[1]) > 0.75 do
+        table.remove(NativeDispatch.GlobalDeflectTimes, 1)
+    end
+
     if lpAlive and lpRoot and inMatch then
+        local myPos = lpRoot.Position
         for _, entry in ipairs(balls) do
             local inst, part = entry.Inst, entry.Part
-            local track = sampleBallKinematics(inst, part, lpRoot.Position, now)
+            local track = sampleBallKinematics(inst, part, myPos, now)
             local tgtName = BB.GetBallTargetName(inst, part)
             if tgtName then
                 activeBallTargetNames[tgtName] = true
             end
 
-            local toBall = part.Position - lpRoot.Position
+            -- Server ParrySuccess confirmation immediately re-arms volley if ball deflects back to us
+            if NativeDispatch.ServerParryConfirmedAt > track.ConfirmedResetStamp then
+                track.ConfirmedResetStamp = NativeDispatch.ServerParryConfirmedAt
+                if tgtName ~= LocalPlayer.Name and tgtName ~= LocalPlayer.DisplayName then
+                    track.ParriedVolley = false
+                end
+            end
+
+            local toBall = track.LivePos - myPos
             local dist = toBall.Magnitude
             local dirToBall = (dist > 0.01) and (toBall / dist) or Vector3.new(0, 0, -1)
             local dotInward = (track.Speed > 2) and track.Vel.Unit:Dot(-dirToBall) or 0
 
-            -- Reset parry lock instantaneously once deflected outward (works cleanly in Training & Multiball!)
-            if track.ParriedVolley and dotInward < -0.22 and track.ApproachVel < -8 and (now - track.ParryFiredAt) > 0.06 then
+            -- Reset volley lock as soon as ball moves away after our deflect (Training & Multiball safe)
+            if track.ParriedVolley and dotInward < -0.18 and track.ApproachVel < -6 and (now - track.ParryFiredAt) > 0.05 then
                 track.ParriedVolley = false
             end
 
@@ -1927,24 +1988,28 @@ local function stepParryCombat()
             local softApproach = (not Config.Parry.RequireTargetLock or entry.IsTraining) and (dotInward >= 0.85 and track.ApproachVel > 12)
             local relevant = isTargeted or softApproach
 
-            -- Compute exact quadratic TTI accounting for velocity + acceleration along arrival chord
+            -- Calibrated sword parry contact envelope + quadratic TTI along dead-reckoned trajectory
             local appAccel = track.Accel:Dot(-dirToBall)
-            local hitBoxPad = 4.2 + part.Size.Magnitude * 0.35
+            local rangeBonus = (LocalPlayer:GetAttribute("IncreasedParryRangeEnabled") == true) and 1.25 or 0
+            local hitBoxPad = 5.4 + rangeBonus + part.Size.Magnitude * 0.25
             local effDist = math.max(dist - hitBoxPad, 0)
             local tti = solveQuadraticTTI(effDist, track.ApproachVel, appAccel)
 
             local offsetSec = Config.Parry.TimingOffsetMs / 1000
-            local triggerLimit = math.clamp(Config.Parry.TriggerWindowSec + pingSec + offsetSec, 0.04, 0.65)
-            local reqRadius = math.clamp(hitBoxPad + math.max(track.ApproachVel, track.Speed * 0.85) * triggerLimit, 11, 240)
+            local triggerLimit = math.clamp(Config.Parry.TriggerWindowSec + pingSec + offsetSec, 0.04, 0.62)
+            local reqRadius = math.clamp(hitBoxPad + math.max(track.ApproachVel, track.Speed * 0.82) * triggerLimit, 14.5, 250)
 
-            -- Evaluate Closest Point of Approach over lookahead to avoid whiffing sideways curves
-            local cpaTime = (track.Speed > 2) and math.clamp(-(toBall:Dot(track.Vel)) / (track.Vel:Dot(track.Vel)), 0, math.min(triggerLimit, 0.35)) or 0
+            -- Closest Point of Approach (CPA) over arrival horizon
+            local cpaTime = (track.Speed > 2)
+                and math.clamp(-(toBall:Dot(track.Vel)) / (track.Vel:Dot(track.Vel)), 0, math.min(triggerLimit + 0.05, 0.38))
+                or 0
             local cpaDist = (toBall + track.Vel * cpaTime).Magnitude
 
             if relevant and tti < primaryTTI then
                 primaryTTI = tti
                 primaryBall = inst
                 primaryPart = part
+                primaryVisPart = entry.VisualPart or part
                 primaryTrack = track
                 primaryDist = dist
                 primaryReqRadius = reqRadius
@@ -1952,64 +2017,65 @@ local function stepParryCombat()
             elseif not primaryBall and dist < primaryDist then
                 primaryBall = inst
                 primaryPart = part
+                primaryVisPart = entry.VisualPart or part
                 primaryTrack = track
                 primaryDist = dist
                 primaryReqRadius = reqRadius
                 primaryTargeted = isTargeted
             end
 
-            if parryActive and relevant then
-                -- Anti-Curve Guard: wait until inward trajectory stabilizes unless ball enters lethal close distance
+            if parryActive and relevant and track.Speed > 1.5 then
+                -- Speed-proportional Anti-Curve filter: waits out wide fake curves, guaranteed parry before criticalTime
+                local criticalTime = math.max(pingSec + 0.075, 0.095)
                 local curveSafe = true
-                if Config.Parry.AntiCurve and now < track.CurvedUntil then
-                    local criticalDist = math.max(reqRadius * 0.62, 16)
-                    if dist > criticalDist and dotInward < Config.Parry.CurveSensitivity then
+                if Config.Parry.AntiCurve and tti > criticalTime then
+                    if now < track.CurvedUntil and dotInward < Config.Parry.CurveSensitivity then
+                        curveSafe = false
+                    elseif cpaDist > math.max(hitBoxPad + 11.5, reqRadius * 0.58) and dotInward < (Config.Parry.CurveSensitivity * 0.85) then
                         curveSafe = false
                     end
-                elseif Config.Parry.AntiCurve and cpaDist > math.max(reqRadius * 0.72, 19) and dotInward < (Config.Parry.CurveSensitivity * 0.85) then
-                    curveSafe = false
                 end
 
-                -- Reset volley guard cleanly if cooldown elapsed and ball still dangerously close
-                if track.ParriedVolley and Config.Parry.EmergencyFailsafe and (now - track.ParryFiredAt) > 0.38 and effDist <= math.max(13, reqRadius * 0.42) then
+                -- Re-arm failsafe if ball remains dangerously inbound after cooldown window
+                if track.ParriedVolley and Config.Parry.EmergencyFailsafe and (now - track.ParryFiredAt) > 0.34 and (tti <= criticalTime or effDist <= 13.5) then
                     track.ParriedVolley = false
                 end
 
-                -- Clash / Spam Trigger Check
+                -- Clash / Spam Detection (combines per-ball deflects + global ParrySuccessAll burst + dynamic clash spacing)
                 local spamHold = isBindDown(Config.Parry.SpamKey) or ToggleStates.Spam
-                local rapidDeflects = (#track.DeflectHistory >= 3 and (now - track.DeflectHistory[#track.DeflectHistory]) < 0.36)
-                local clashDistCap = Config.Parry.SpamDistance + math.clamp(track.Speed * 0.04, 0, 22)
+                local rapidBallDeflects = (#track.DeflectHistory >= 2 and (now - track.DeflectHistory[#track.DeflectHistory]) < 0.34)
+                local rapidGlobalDeflects = (#NativeDispatch.GlobalDeflectTimes >= 3 and (now - NativeDispatch.GlobalDeflectTimes[#NativeDispatch.GlobalDeflectTimes]) < 0.32)
+                local clashDistCap = Config.Parry.SpamDistance + math.clamp(track.Speed * 0.045, 0, 24)
                 local autoClash = Config.Parry.AutoSpam
                     and nearestEnemyDist <= clashDistCap
-                    and (rapidDeflects or (dist <= clashDistCap and track.Speed >= 48))
+                    and dist <= (clashDistCap + 6)
+                    and ((rapidBallDeflects or rapidGlobalDeflects) or (nearestEnemyDist <= 19 and track.Speed >= 55))
 
                 if spamHold or autoClash then
                     local spamPeriod = 1 / math.clamp(Config.Parry.SpamRateHz, 15, 60)
                     if (now - lastSpamTick) >= spamPeriod then
                         lastSpamTick = now
-                        fireParryAction(cam, lpRoot)
+                        fireParryAction(cam, lpRoot, true)
                         track.ParryFiredAt = now
                         track.ParriedVolley = true
                     end
                 elseif not track.ParriedVolley and curveSafe then
-                    if tti <= triggerLimit or (effDist <= reqRadius and dotInward >= Config.Parry.CurveSensitivity) then
-                        fireParryAction(cam, lpRoot)
+                    if tti <= triggerLimit or (effDist <= 3.5 and track.ApproachVel > 4) then
+                        fireParryAction(cam, lpRoot, false)
                         track.ParryFiredAt = now
                         track.ParriedVolley = true
                     end
-                elseif Config.Ability.AutoAbility and track.ParriedVolley and (now - track.ParryFiredAt) < 0.35 then
-                    -- Emergency Ability Rescue if ball is < 0.12s away during parry cooldown
-                    if Config.Ability.TriggerMode == "Emergency" and tti <= (0.12 + pingSec * 0.5) and dist < 18 then
+                elseif Config.Ability.AutoAbility and track.ParriedVolley and (now - track.ParryFiredAt) < 0.36 then
+                    if Config.Ability.TriggerMode == "Emergency" and tti <= (0.11 + pingSec * 0.5) and dist < 19 then
                         fireAbilityAction()
                     end
                 end
 
-                if Config.Ability.AutoAbility and Config.Ability.TriggerMode == "Aggressive" and dist < math.max(28, reqRadius * 0.9) and isTargeted then
+                if Config.Ability.AutoAbility and Config.Ability.TriggerMode == "Aggressive" and dist < math.max(26, reqRadius * 0.88) and isTargeted then
                     fireAbilityAction()
                 end
             end
 
-            -- Optional Follow Ball movement (yields to manual WASD input)
             if Config.Ability.FollowBall and lpHum and (now - lastFollowTick) >= 0.08 then
                 lastFollowTick = now
                 local manualMove = lpHum.MoveDirection.Magnitude > 0.15
@@ -2018,11 +2084,11 @@ local function stepParryCombat()
                     or UserInputService:IsKeyDown(Enum.KeyCode.S)
                     or UserInputService:IsKeyDown(Enum.KeyCode.D)
                 if not manualMove and primaryPart then
-                    local delta = primaryPart.Position - lpRoot.Position
+                    local delta = track.LivePos - myPos
                     local flatDelta = Vector3.new(delta.X, 0, delta.Z)
                     local fDist = flatDelta.Magnitude
                     if fDist > Config.Ability.FollowDistance + 4 then
-                        local dest = lpRoot.Position + flatDelta.Unit * (fDist - Config.Ability.FollowDistance)
+                        local dest = myPos + flatDelta.Unit * (fDist - Config.Ability.FollowDistance)
                         lpHum:MoveTo(dest)
                     end
                 end
@@ -2032,6 +2098,7 @@ local function stepParryCombat()
 
     FrameState.PrimaryBall = primaryBall
     FrameState.PrimaryPart = primaryPart
+    FrameState.PrimaryVisualPart = primaryVisPart
     FrameState.PrimaryTrack = primaryTrack
     FrameState.PrimaryDist = primaryDist
     FrameState.PrimaryTTI = primaryTTI
@@ -2043,6 +2110,8 @@ local function stepVisualsAndEsp(dt: number)
     if not Session.IsAlive() then return end
     local cam = Workspace.CurrentCamera
     if not cam then return end
+    local vp = cam.ViewportSize
+    if vp.X <= 1 or vp.Y <= 1 then return end
     local now = os.clock()
 
     local lpChar = LocalPlayer.Character
@@ -2050,23 +2119,29 @@ local function stepVisualsAndEsp(dt: number)
     local inMatch = FrameState.InMatch
     local parryActive = FrameState.ParryActive
     local primaryBall = FrameState.PrimaryBall
-    local primaryPart = FrameState.PrimaryPart
+    local primaryVisPart = FrameState.PrimaryVisualPart
     local primaryTrack = FrameState.PrimaryTrack
     local primaryTTI = FrameState.PrimaryTTI
     local primaryReqRadius = FrameState.PrimaryReqRadius
     local primaryTargeted = FrameState.PrimaryTargeted
 
-    -- Update Parry Range 3D Ring Visualizer
+    -- 1. Smoothly Interpolated 3D Parry Range Ring
     if Config.Visuals.ParryVisualizer and lpAlive and lpRoot and inMatch then
         local segs = math.clamp(math.floor(Config.Visuals.RingSegments / 4) * 4, 24, 72)
         ensureRingLines(segs)
+        local targetRad = math.clamp(primaryTrack and primaryReqRadius or 14.5, 11, 95)
+        displayRingRadius = displayRingRadius + (targetRad - displayRingRadius) * math.clamp(dt * 18, 0.12, 1.0)
+
         local rColor = primaryTargeted and THEME.Danger or (parryActive and THEME.Accent or THEME.TextMuted)
-        local rad = math.clamp(primaryTrack and primaryReqRadius or 14, 10, 95)
-        local baseY = lpRoot.Position.Y - 2.6
+        local baseY = lpRoot.Position.Y - 2.7
         local pts2D: { Vector2? } = table.create(segs + 1)
         for i = 0, segs do
             local ang = (i / segs) * (math.pi * 2)
-            local wp = Vector3.new(lpRoot.Position.X + math.cos(ang) * rad, baseY, lpRoot.Position.Z + math.sin(ang) * rad)
+            local wp = Vector3.new(
+                lpRoot.Position.X + math.cos(ang) * displayRingRadius,
+                baseY,
+                lpRoot.Position.Z + math.sin(ang) * displayRingRadius
+            )
             local sp = cam:WorldToViewportPoint(wp)
             if sp.Z > 0.35 then
                 pts2D[i + 1] = Vector2.new(sp.X, sp.Y)
@@ -2095,13 +2170,13 @@ local function stepVisualsAndEsp(dt: number)
         end
     end
 
-    -- Ball Trajectory + Speed/TTI Readout + Curve Target Line
-    if primaryPart and primaryPart.Parent and primaryTrack then
-        local pPos = primaryPart.Position
-        local bSp, bOn = cam:WorldToViewportPoint(pPos)
-        if Config.Visuals.BallTrajectory and bSp.Z > 0.35 and primaryTrack.Speed > 2 then
-            local horizon = math.clamp(math.min(primaryTTI, 0.35), 0.08, 0.35)
-            local endPos = pPos + primaryTrack.Vel * horizon + primaryTrack.Accel * (0.5 * horizon * horizon)
+    -- 2. Smooth Ball Trajectory & Telemetry (uses interpolated visual ball or dead-reckoned LivePos, zero 20Hz stutter!)
+    if primaryTrack and primaryBall and primaryBall.Parent then
+        local renderBallPos = (primaryVisPart and primaryVisPart.Parent) and primaryVisPart.Position or primaryTrack.LivePos
+        local bSp, bOn = cam:WorldToViewportPoint(renderBallPos)
+        if Config.Visuals.BallTrajectory and bSp.Z > 0.35 and primaryTrack.Speed > 3 then
+            local horizon = math.clamp(math.min(primaryTTI, 0.32), 0.08, 0.32)
+            local endPos = renderBallPos + primaryTrack.Vel * horizon + primaryTrack.Accel * (0.5 * horizon * horizon)
             local eSp = cam:WorldToViewportPoint(endPos)
             if eSp.Z > 0.35 then
                 if BallTrajLine then
@@ -2127,9 +2202,9 @@ local function stepVisualsAndEsp(dt: number)
         if BallInfoTxt then
             if Config.Visuals.BallTelemetry and bOn and bSp.Z > 0.35 then
                 local ttiStr = (primaryTTI < 10) and string.format("%.2fs", primaryTTI) or "--"
-                BallInfoTxt.Text = string.format("%.0f st/s · TTI %s", primaryTrack.Speed, ttiStr)
+                BallInfoTxt.Text = string.format("%.0f st/s · %s", primaryTrack.Speed, ttiStr)
                 BallInfoTxt.Color = primaryTargeted and THEME.Danger or THEME.TextPrimary
-                BallInfoTxt.Position = Vector2.new(bSp.X, bSp.Y - 22)
+                BallInfoTxt.Position = Vector2.new(math.floor(bSp.X + 0.5), math.floor(bSp.Y - 22 + 0.5))
                 BallInfoTxt.Visible = true
             else
                 BallInfoTxt.Visible = false
@@ -2162,18 +2237,20 @@ local function stepVisualsAndEsp(dt: number)
         end
     end
 
-    -- Player ESP Loop
+    -- 3. Clean, Perspective-True, Pixel-Stabilized Player ESP
     for _, p in ipairs(Players:GetPlayers()) do
         if p ~= LocalPlayer and not PlayerEsp[p] then
             ensurePlayerEsp(p)
         end
     end
-    local vp = cam.ViewportSize
+
     local camPos = cam.CFrame.Position
+    local boxAlpha = math.clamp(dt * 38, 0.38, 1.0)
+
     for plr, entry in pairs(PlayerEsp) do
         local ch = plr.Character
         local okA, _, rt = BB.IsAliveModel(plr, ch)
-        local aliveInMatch = (not Config.Visuals.OnlyAlive) or BB.IsPlayerInAliveMatch(plr)
+        local aliveInMatch = (not Config.Visuals.OnlyAlive) or BB.IsCharacterInAliveFolder(ch)
         if not Config.Visuals.EspEnabled or not okA or not ch or not rt or not aliveInMatch then
             hideEspEntry(entry, false)
             continue
@@ -2184,9 +2261,21 @@ local function stepVisualsAndEsp(dt: number)
             continue
         end
 
-        local isTarget = (activeBallTargetNames[plr.Name] == true) or BB.HasBladeBallTargetHighlight(ch)
-        local isCurveTgt = (CurrentCurveTarget == plr and Config.Curve.Enabled)
-        local col = isTarget and THEME.Danger or (isCurveTgt and THEME.Warn or (BB.IsAlly(plr) and THEME.Success or THEME.Accent))
+        -- Strict target detection (never confuses ParryHighlight cooldown with incoming ball target!)
+        local isTarget = (activeBallTargetNames[plr.Name] == true) or BB.HasTrueTargetHighlight(ch)
+        local onParryCD = (not isTarget) and BB.IsOnParryCooldown(ch)
+        local isAlly = BB.IsAlly(plr)
+
+        local col: Color3
+        if isTarget then
+            col = THEME.Danger
+        elseif isAlly then
+            col = THEME.Success
+        elseif onParryCD then
+            col = THEME.Warn
+        else
+            col = THEME.EspNeutral
+        end
 
         if Config.Visuals.Highlights then
             if not entry.Highlight or entry.Highlight.Parent ~= ch then
@@ -2194,8 +2283,8 @@ local function stepVisualsAndEsp(dt: number)
                 local hl = Instance.new("Highlight")
                 hl.Name = "DeltaBB_Chams"
                 hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
-                hl.FillTransparency = 0.72
-                hl.OutlineTransparency = 0.15
+                hl.FillTransparency = 0.78
+                hl.OutlineTransparency = 0.22
                 hl.Adornee = ch
                 hl.Parent = ch
                 entry.Highlight = hl
@@ -2207,21 +2296,22 @@ local function stepVisualsAndEsp(dt: number)
             entry.Highlight.Enabled = false
         end
 
-        local sp, onScr = cam:WorldToViewportPoint(rt.Position)
+        local rootPos = rt.Position
+        local sp, onScr = cam:WorldToViewportPoint(rootPos)
         local d = entry.Draw
         if not onScr or sp.Z <= 0.35 then
             hideEspEntry(entry, Config.Visuals.Highlights)
-            if Config.Visuals.Arrows and d.Arrow then
+            if Config.Visuals.Arrows and d.Arrow and (isTarget or dist <= 110) then
                 local vCenter = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
                 local dir2 = Vector2.new(sp.X - vCenter.X, sp.Y - vCenter.Y)
                 if sp.Z < 0 then dir2 = -dir2 end
                 if dir2.Magnitude > 1 then
                     dir2 = dir2.Unit
-                    local tip = vCenter + dir2 * math.min(vp.X, vp.Y) * 0.38
+                    local tip = vCenter + dir2 * math.min(vp.X, vp.Y) * 0.41
                     local perp = Vector2.new(-dir2.Y, dir2.X)
                     d.Arrow.PointA = tip
-                    d.Arrow.PointB = tip - dir2 * 12 + perp * 6
-                    d.Arrow.PointC = tip - dir2 * 12 - perp * 6
+                    d.Arrow.PointB = tip - dir2 * 10 + perp * 5
+                    d.Arrow.PointC = tip - dir2 * 10 - perp * 5
                     d.Arrow.Color = col
                     d.Arrow.Visible = true
                 end
@@ -2230,12 +2320,31 @@ local function stepVisualsAndEsp(dt: number)
         end
         if d.Arrow then d.Arrow.Visible = false end
 
-        local topSp = cam:WorldToViewportPoint(rt.Position + Vector3.new(0, 2.7, 0))
-        local botSp = cam:WorldToViewportPoint(rt.Position - Vector3.new(0, 3.0, 0))
-        local bh = math.clamp(math.abs(botSp.Y - topSp.Y), 10, 420)
-        local bw = bh * 0.62
-        local bx = sp.X - bw * 0.5
-        local by = sp.Y - bh * 0.5
+        -- Perspective-accurate world vertical bounds anchored purely to HumanoidRootPart (immune to R6 Twirl/flip wobble)
+        local topSp = cam:WorldToViewportPoint(rootPos + Vector3.new(0, 2.55, 0))
+        local botSp = cam:WorldToViewportPoint(rootPos - Vector3.new(0, 2.95, 0))
+        local rawTopY = math.min(topSp.Y, botSp.Y)
+        local rawBotY = math.max(topSp.Y, botSp.Y)
+        local rawH = math.clamp(rawBotY - rawTopY, 12, 420)
+        local rawW = rawH * 0.58
+        local rawX = (topSp.X + botSp.X) * 0.5 - rawW * 0.5
+        local rawY = rawTopY
+
+        -- Smooth sub-pixel transitions & snap to integer pixel coordinates for crisp flicker-free lines
+        if not entry.SmX or math.abs(rawX - (entry.SmX :: number)) > 48 or math.abs(rawY - (entry.SmY :: number)) > 48 then
+            entry.SmX, entry.SmY, entry.SmW, entry.SmH = rawX, rawY, rawW, rawH
+        else
+            entry.SmX = (entry.SmX :: number) + (rawX - (entry.SmX :: number)) * boxAlpha
+            entry.SmY = (entry.SmY :: number) + (rawY - (entry.SmY :: number)) * boxAlpha
+            entry.SmW = (entry.SmW :: number) + (rawW - (entry.SmW :: number)) * boxAlpha
+            entry.SmH = (entry.SmH :: number) + (rawH - (entry.SmH :: number)) * boxAlpha
+        end
+
+        local bx = math.floor((entry.SmX :: number) + 0.5)
+        local by = math.floor((entry.SmY :: number) + 0.5)
+        local bw = math.max(math.floor((entry.SmW :: number) + 0.5), 8)
+        local bh = math.max(math.floor((entry.SmH :: number) + 0.5), 12)
+        local cx = math.floor(bx + bw * 0.5 + 0.5)
 
         if Config.Visuals.Box == "2D" and d.Box and d.BoxOut then
             d.BoxOut.Position = Vector2.new(bx, by)
@@ -2245,12 +2354,15 @@ local function stepVisualsAndEsp(dt: number)
             d.Box.Size = Vector2.new(bw, bh)
             d.Box.Color = col
             d.Box.Visible = true
-            for i = 1, 8 do if d["C" .. i] then d["C" .. i].Visible = false end end
+            for i = 1, 8 do
+                if d["C" .. i] then d["C" .. i].Visible = false end
+                if d["CO" .. i] then d["CO" .. i].Visible = false end
+            end
         elseif Config.Visuals.Box == "Corner" then
             if d.Box then d.Box.Visible = false end
             if d.BoxOut then d.BoxOut.Visible = false end
-            local cw = math.max(bw * 0.25, 4)
-            local chLen = math.max(bh * 0.22, 4)
+            local cw = math.max(math.floor(bw * 0.24 + 0.5), 4)
+            local chLen = math.max(math.floor(bh * 0.20 + 0.5), 4)
             local segs = {
                 { Vector2.new(bx, by), Vector2.new(bx + cw, by) },
                 { Vector2.new(bx, by), Vector2.new(bx, by + chLen) },
@@ -2262,7 +2374,13 @@ local function stepVisualsAndEsp(dt: number)
                 { Vector2.new(bx + bw, by + bh), Vector2.new(bx + bw, by + bh - chLen) },
             }
             for i, s in ipairs(segs) do
+                local lo = d["CO" .. i]
                 local ln = d["C" .. i]
+                if lo then
+                    lo.From = s[1]
+                    lo.To = s[2]
+                    lo.Visible = true
+                end
                 if ln then
                     ln.From = s[1]
                     ln.To = s[2]
@@ -2273,31 +2391,49 @@ local function stepVisualsAndEsp(dt: number)
         else
             if d.Box then d.Box.Visible = false end
             if d.BoxOut then d.BoxOut.Visible = false end
-            for i = 1, 8 do if d["C" .. i] then d["C" .. i].Visible = false end end
+            for i = 1, 8 do
+                if d["C" .. i] then d["C" .. i].Visible = false end
+                if d["CO" .. i] then d["CO" .. i].Visible = false end
+            end
         end
 
         if Config.Visuals.NameTag and d.Name then
-            local prefix = isTarget and "[TARGET] " or (isCurveTgt and "★ " or "")
+            local prefix = isTarget and "● " or ""
             d.Name.Text = prefix .. plr.DisplayName
-            d.Name.Color = col
-            d.Name.Position = Vector2.new(sp.X, by - 15)
+            d.Name.Color = isTarget and THEME.Danger or (isAlly and THEME.Success or THEME.TextPrimary)
+            d.Name.Position = Vector2.new(cx, by - 16)
             d.Name.Visible = true
         elseif d.Name then
             d.Name.Visible = false
         end
 
-        if Config.Visuals.Distance and d.Bottom then
-            d.Bottom.Text = string.format("%.0fm", dist)
-            d.Bottom.Color = Color3.fromRGB(226, 232, 240)
-            d.Bottom.Position = Vector2.new(sp.X, by + bh + 3)
-            d.Bottom.Visible = true
-        elseif d.Bottom then
-            d.Bottom.Visible = false
+        if d.Bottom then
+            local parts: { string } = {}
+            if Config.Visuals.Distance then
+                table.insert(parts, string.format("%dm", math.floor(dist + 0.5)))
+            end
+            if Config.Visuals.AbilityTag then
+                if onParryCD then
+                    table.insert(parts, "CD")
+                end
+                local ab = plr:GetAttribute("CurrentlyEquippedAbility")
+                if type(ab) == "string" and ab ~= "" then
+                    table.insert(parts, ab)
+                end
+            end
+            if #parts > 0 then
+                d.Bottom.Text = table.concat(parts, " · ")
+                d.Bottom.Color = onParryCD and THEME.Warn or THEME.EspSubText
+                d.Bottom.Position = Vector2.new(cx, by + bh + 3)
+                d.Bottom.Visible = true
+            else
+                d.Bottom.Visible = false
+            end
         end
 
         if Config.Visuals.Tracers and d.Tracer then
-            d.Tracer.From = Vector2.new(vp.X * 0.5, vp.Y)
-            d.Tracer.To = Vector2.new(sp.X, by + bh)
+            d.Tracer.From = Vector2.new(math.floor(vp.X * 0.5 + 0.5), vp.Y)
+            d.Tracer.To = Vector2.new(cx, by + bh)
             d.Tracer.Color = col
             d.Tracer.Visible = true
         elseif d.Tracer then
@@ -2305,7 +2441,7 @@ local function stepVisualsAndEsp(dt: number)
         end
     end
 
-    -- Header & Footer Stats (~4 Hz) using true RenderStepped dt
+    -- 4. Header & Footer Telemetry (~4 Hz)
     fpsAcc += dt
     fpsFrames += 1
     if (now - lastStatsTick) >= 0.25 then
@@ -2313,42 +2449,46 @@ local function stepVisualsAndEsp(dt: number)
         fpsAcc, fpsFrames, lastStatsTick = 0, 0, now
         StatusLbl.Text = string.format("%d FPS · %.0fms", fps, smoothedPingMs)
 
+        local nativeReady = (NativeDispatch.BlockBtn ~= nil or NativeDispatch.SwordsBlockFn ~= nil)
+        local modeTag = nativeReady and "Native PRY" or "Key F"
         local spamHold = isBindDown(Config.Parry.SpamKey) or ToggleStates.Spam
         if spamHold then
-            BallStatusLbl.Text = "SPAM ACTIVE · Max Speed"
+            BallStatusLbl.Text = "SPAM ACTIVE · Max Cadence"
             BallStatusLbl.TextColor3 = THEME.Danger
         elseif not parryActive then
             BallStatusLbl.Text = "Parry: Standby"
             BallStatusLbl.TextColor3 = THEME.TextMuted
         elseif not inMatch then
-            BallStatusLbl.Text = "Parry: ACTIVE (In Lobby)"
+            BallStatusLbl.Text = string.format("Parry: READY (%s · Spectating)", modeTag)
             BallStatusLbl.TextColor3 = THEME.Success
         elseif primaryBall and primaryTrack then
             local ttiTxt = (primaryTTI < 10) and string.format("%.2fs", primaryTTI) or "--"
             if primaryTargeted then
                 BallStatusLbl.Text = string.format("INCOMING %.0f st/s · TTI %s", primaryTrack.Speed, ttiTxt)
-                BallStatusLbl.TextColor3 = THEME.Warn
+                BallStatusLbl.TextColor3 = THEME.Danger
             else
-                BallStatusLbl.Text = string.format("Track: %.0f st/s · %s", primaryTrack.Speed, isValidRemoteInstance(SpyState.ParryRemote) and "Remote" or "Keypress")
+                BallStatusLbl.Text = string.format("Track: %.0f st/s · %s", primaryTrack.Speed, modeTag)
                 BallStatusLbl.TextColor3 = THEME.Accent
             end
         else
-            BallStatusLbl.Text = string.format("Parry: ACTIVE (%s)", isValidRemoteInstance(SpyState.ParryRemote) and "Remote Ready" or "Key F Ready")
+            BallStatusLbl.Text = string.format("Parry: ACTIVE (%s)", modeTag)
             BallStatusLbl.TextColor3 = THEME.Success
         end
     end
 end
 
--- Combat runs on Heartbeat (post-physics) AND RenderStepped (sub-frame catch), while Visuals/FPS run cleanly on RenderStep
+-- Post-physics Heartbeat + Post-camera BindToRenderStep (zero camera lag / zero ESP jitter!)
 Session.Bind(RunService.Heartbeat, stepParryCombat)
-Session.Bind(RunService.RenderStepped, function(dt: number)
+
+pcall(RunService.UnbindFromRenderStep, RunService, "DeltaBladeBallRender")
+RunService:BindToRenderStep("DeltaBladeBallRender", Enum.RenderPriority.Last.Value, function(dt: number)
+    if not Session.IsAlive() then return end
     stepParryCombat()
     stepVisualsAndEsp(dt)
 end)
 
-pcall(RunService.UnbindFromRenderStep, RunService, "DeltaBladeBallRender")
-
 Session.OnStop(function()
+    pcall(RunService.UnbindFromRenderStep, RunService, "DeltaBladeBallRender")
     for _, e in pairs(PlayerEsp) do
         for _, obj in pairs(e.Draw) do
             if obj then pcall(function() obj:Remove() end) end
