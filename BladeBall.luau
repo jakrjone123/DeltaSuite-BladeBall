@@ -871,6 +871,8 @@ type BallTrack = {
     ParryFiredAt: number,
     ConfirmedResetStamp: number,
     DeflectHistory: { number },
+    InvolvedDeflects: { number },
+    ClashUntil: number,
     CurvedUntil: number,
 }
 
@@ -987,6 +989,8 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
             ParryFiredAt = -10,
             ConfirmedResetStamp = NativeDispatch.ServerParryConfirmedAt,
             DeflectHistory = {},
+            InvolvedDeflects = {},
+            ClashUntil = 0,
             CurvedUntil = 0,
         }
         BallTracks[inst] = rec
@@ -996,10 +1000,21 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
     -- Detect target / source deflect change
     if curTarget ~= rec.LastTargetName or curSource ~= rec.LastSourceName then
         table.insert(rec.DeflectHistory, now)
-        while #rec.DeflectHistory > 0 and (now - rec.DeflectHistory[1]) > 0.80 do
+        while #rec.DeflectHistory > 0 and (now - rec.DeflectHistory[1]) > 0.85 do
             table.remove(rec.DeflectHistory, 1)
         end
-        if curTarget ~= LocalPlayer.Name and curTarget ~= LocalPlayer.DisplayName then
+
+        local meName = LocalPlayer.Name
+        local meDisp = LocalPlayer.DisplayName
+        local involvesMe = (curTarget == meName or curTarget == meDisp or curSource == meName or curSource == meDisp)
+        if involvesMe then
+            table.insert(rec.InvolvedDeflects, now)
+            while #rec.InvolvedDeflects > 0 and (now - rec.InvolvedDeflects[1]) > 0.85 do
+                table.remove(rec.InvolvedDeflects, 1)
+            end
+        end
+
+        if curTarget ~= meName and curTarget ~= meDisp then
             rec.ParriedVolley = false
         elseif curSource ~= rec.LastSourceName then
             rec.ParriedVolley = false
@@ -1026,8 +1041,11 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
         rec.LastSourceName = curSource
     end
 
-    while #rec.DeflectHistory > 0 and (now - rec.DeflectHistory[1]) > 0.80 do
+    while #rec.DeflectHistory > 0 and (now - rec.DeflectHistory[1]) > 0.85 do
         table.remove(rec.DeflectHistory, 1)
+    end
+    while #rec.InvolvedDeflects > 0 and (now - rec.InvolvedDeflects[1]) > 0.85 do
+        table.remove(rec.InvolvedDeflects, 1)
     end
 
     -- Track exact replication packet arrivals so inter-packet frames extrapolate smoothly at 240Hz
@@ -1375,7 +1393,7 @@ TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 12
 TitleLbl.TextColor3 = THEME.TextPrimary
 TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
-TitleLbl.Text = "DELTA · Blade Ball v1.4"
+TitleLbl.Text = "DELTA · Blade Ball v1.5"
 TitleLbl.Parent = Header
 
 local TabHolder = Instance.new("Frame")
@@ -2039,6 +2057,9 @@ local FrameState = {
     PrimaryTTI = math.huge,
     PrimaryReqRadius = 14.5,
     PrimaryTargeted = false,
+    AutoClashActive = false,
+    AutoClashHz = 0,
+    AutoClashEnemyDist = math.huge,
     ParryActive = false,
     InMatch = true,
 }
@@ -2075,10 +2096,21 @@ local function stepParryCombat()
     local primaryTTI = math.huge
     local primaryReqRadius = 14.5
     local primaryTargeted = false
+    local anyAutoClash = false
+    local activeClashHz = 0
 
     local nearestEnemyDist = math.huge
+    local nearestEnemyPlr: Player? = nil
     if lpAlive and lpRoot then
-        nearestEnemyDist = getNearestAliveEnemyDistance(lpRoot)
+        nearestEnemyDist, nearestEnemyPlr = getNearestAliveEnemyDistance(lpRoot)
+    end
+    local spamHoldGlobal = isBindDown(Config.Parry.SpamKey) or ToggleStates.Spam
+    if lpAlive and lpRoot and inMatch and spamHoldGlobal then
+        local manualPeriod = 1 / math.clamp(Config.Parry.SpamRateHz, 15, 60)
+        if (now - lastSpamTick) >= manualPeriod then
+            lastSpamTick = now
+            fireParryAction(cam, lpRoot, true)
+        end
     end
 
     while #NativeDispatch.GlobalDeflectTimes > 0 and (now - NativeDispatch.GlobalDeflectTimes[1]) > 0.75 do
@@ -2201,7 +2233,57 @@ local function stepParryCombat()
                 primaryTargeted = isTargeted
             end
 
-            if parryActive and relevant and (track.Speed > 1.5 or relSpeed > 4.0) then
+            -- Verified Auto-Clash / Spam Engine (runs EVEN on alternating frames when target briefly says opponent!)
+            local meName = LocalPlayer.Name
+            local meDisp = LocalPlayer.DisplayName
+            local srcName = BB.GetBallSourceName(inst, part)
+            local involvesMe = isTargeted or (srcName == meName or srcName == meDisp)
+            local enemyInPair = (nearestEnemyPlr ~= nil) and (tgtName == nearestEnemyPlr.Name or srcName == nearestEnemyPlr.Name)
+            local involCount = #track.InvolvedDeflects
+            local lastGap = (involCount >= 2) and (track.InvolvedDeflects[involCount] - track.InvolvedDeflects[involCount - 1]) or math.huge
+            local pairSpan3 = (involCount >= 3) and (track.InvolvedDeflects[involCount] - track.InvolvedDeflects[involCount - 2]) or math.huge
+            local rapidTrueDuel = ((lastGap <= 0.34) and (now - track.InvolvedDeflects[involCount]) <= 0.42)
+                or ((pairSpan3 <= 0.62) and (now - track.InvolvedDeflects[involCount]) <= 0.45)
+
+            local clashSpeedRef = math.max(track.Speed, relSpeed)
+            local clashDistCap = Config.Parry.SpamDistance + math.clamp(clashSpeedRef * 0.045, 0, 22)
+            local ballInDuelZone = dist <= (clashDistCap + 8)
+            local enemyCloseNow = (nearestEnemyDist <= clashDistCap)
+            local ultraCloseRapid = (clashSpeedRef >= 52) and (
+                (enemyInPair and nearestEnemyDist <= 18.5)
+                or (involvesMe and nearestEnemyDist <= 13.0)
+            )
+
+            -- Clear clash latch instantly if enemy backs away, dies, or ball leaves to a 3rd player far away
+            local thirdPartyBreak = (not involvesMe) and (not enemyInPair) and (dist > clashDistCap + 10)
+            if thirdPartyBreak or nearestEnemyDist > (clashDistCap + 7) then
+                track.ClashUntil = 0
+            elseif Config.Parry.AutoSpam and parryActive and enemyCloseNow and ballInDuelZone and (rapidTrueDuel or ultraCloseRapid) then
+                -- Smooth hysteresis latch prevents rapid ON/OFF chatter during borderline clashes
+                track.ClashUntil = now + 0.24
+            end
+
+            local autoClashNow = Config.Parry.AutoSpam
+                and parryActive
+                and (not spamHoldGlobal)
+                and (now < track.ClashUntil)
+                and (not thirdPartyBreak)
+                and (nearestEnemyDist <= clashDistCap + 7)
+
+            if autoClashNow then
+                local maxHz = math.clamp(Config.Parry.SpamRateHz, 15, 60)
+                local contactEst = math.max(nearestEnemyDist, 6) / math.max(clashSpeedRef, 42)
+                local dynHz = math.clamp(math.floor(1 / math.clamp(contactEst * 0.40, 1 / maxHz, 1 / 24)), 24, maxHz)
+                local dynPeriod = 1 / dynHz
+                anyAutoClash = true
+                if dynHz > activeClashHz then activeClashHz = dynHz end
+                if (now - lastSpamTick) >= dynPeriod then
+                    lastSpamTick = now
+                    fireParryAction(cam, lpRoot, true)
+                    track.ParryFiredAt = now
+                    track.ParriedVolley = true
+                end
+            elseif parryActive and (not spamHoldGlobal) and relevant and (track.Speed > 1.5 or relSpeed > 4.0) then
                 -- Curve-aware Anti-Curve guard: holds wide fake loops until DotRate bends inward or ball nears criticalTime
                 local criticalTime = math.max(effectivePing + 0.068, 0.088)
                 local curveSafe = true
@@ -2222,25 +2304,7 @@ local function stepParryCombat()
                     track.ParriedVolley = false
                 end
 
-                -- Clash / Spam Detection (combines per-ball deflects + global ParrySuccessAll burst + dynamic clash spacing)
-                local spamHold = isBindDown(Config.Parry.SpamKey) or ToggleStates.Spam
-                local rapidBallDeflects = (#track.DeflectHistory >= 2 and (now - track.DeflectHistory[#track.DeflectHistory]) < 0.34)
-                local rapidGlobalDeflects = (#NativeDispatch.GlobalDeflectTimes >= 3 and (now - NativeDispatch.GlobalDeflectTimes[#NativeDispatch.GlobalDeflectTimes]) < 0.32)
-                local clashDistCap = Config.Parry.SpamDistance + math.clamp(math.max(track.Speed, relSpeed) * 0.045, 0, 24)
-                local autoClash = Config.Parry.AutoSpam
-                    and nearestEnemyDist <= clashDistCap
-                    and dist <= (clashDistCap + 6)
-                    and ((rapidBallDeflects or rapidGlobalDeflects) or (nearestEnemyDist <= 19 and (track.Speed >= 55 or relApproachVel >= 55)))
-
-                if spamHold or autoClash then
-                    local spamPeriod = 1 / math.clamp(Config.Parry.SpamRateHz, 15, 60)
-                    if (now - lastSpamTick) >= spamPeriod then
-                        lastSpamTick = now
-                        fireParryAction(cam, lpRoot, true)
-                        track.ParryFiredAt = now
-                        track.ParriedVolley = true
-                    end
-                elseif not track.ParriedVolley and curveSafe then
+                if not track.ParriedVolley and curveSafe then
                     -- Never fire on straight distance alone while a curved ball is still swinging sideways/outward
                     local straightAlign = (not isCurvingNow) and (relDotInward >= (0.58 + 0.12 * farAlpha))
                     local inStrikeDist = (dist <= reqRadius) and (straightAlign or (curvedTti <= triggerLimit))
@@ -2289,6 +2353,9 @@ local function stepParryCombat()
     FrameState.PrimaryTTI = primaryTTI
     FrameState.PrimaryReqRadius = primaryReqRadius
     FrameState.PrimaryTargeted = primaryTargeted
+    FrameState.AutoClashActive = anyAutoClash
+    FrameState.AutoClashHz = activeClashHz
+    FrameState.AutoClashEnemyDist = nearestEnemyDist
 end
 
 local function stepVisualsAndEsp(dt: number)
@@ -2658,7 +2725,10 @@ local function stepVisualsAndEsp(dt: number)
         local modeTag = nativeReady and "Native PRY" or "Key F"
         local spamHold = isBindDown(Config.Parry.SpamKey) or ToggleStates.Spam
         if spamHold then
-            BallStatusLbl.Text = "SPAM ACTIVE · Max Cadence"
+            BallStatusLbl.Text = string.format("MANUAL SPAM · %d Hz", math.clamp(Config.Parry.SpamRateHz, 15, 60))
+            BallStatusLbl.TextColor3 = THEME.Danger
+        elseif FrameState.AutoClashActive then
+            BallStatusLbl.Text = string.format("AUTO CLASH · %d Hz (%.0fm)", FrameState.AutoClashHz, FrameState.AutoClashEnemyDist)
             BallStatusLbl.TextColor3 = THEME.Danger
         elseif not parryActive then
             BallStatusLbl.Text = "Parry: Standby"
