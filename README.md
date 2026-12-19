@@ -1,4 +1,4 @@
-# Delta Suite — Blade Ball (`v1.4`)
+# Delta Suite — Blade Ball (`v1.5`)
 
 Script modular compacto en Luau para **Blade Ball** con UI táctica Obsidian (`472 x 396`), pipeline nativo de parry `SwordsController` (`Native PRY`), extrapolación sub-paquete a `240Hz` + ecuación cuadrática de impacto (`solveQuadraticTTI`), **Auto Spam / Clash**, **Aim & Curve Control**, **Auto Ability**, **Parry Ring Visualizer** y **Clean Player ESP** estabilizado al píxel.
 
@@ -22,8 +22,8 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/jakrjone123/DeltaSuit
   - Dispara el parry real de `SwordsController` (`Hotbar.Block`) a identidad de juego (`2`) evitando remotos señuelo (`ParryAttempt`) y conservando animaciones, `ParryFuncTiming` y cifrado `PRY`.
   - Extrapola la posición real de la bola entre paquetes de red (`50–65ms`) usando la velocidad autoritativa de `zoomies` (`LinearVelocity`) + `AssemblyLinearVelocity`, eliminando tanto el retraso entre paquetes como picos falsos de velocidad.
   - Ecuación cuadrática de impacto (`0.5·a·t² + v·t - d = 0`) con **velocidad relativa al jugador**, **compensación adaptativa por distancia** (`<= 18m` / `>= 70m`), **simulación de curvas 3D** (`AngVel` + `DotRate` + `simulateCurvedIntercept` para detectar curvas horizontales `Left/Right`, lobs `High Up` y picadas `Down` antes de golpear), etiqueta `[CRV]` y anillo 3D dinámico (`cian -> ámbar -> coral`).
-- **Auto Spam / Clash con desbloqueo instantáneo**
-  - Combina eventos del servidor (`ParrySuccess` y `ParrySuccessAll`) con desbloqueo silencioso `OnParrySuccess(true)` para sostener duelos rápidos (`15–60 Hz`) sin bloqueo por enfriamiento local, además de tecla manual (`X`).
+- **Auto Spam / Clash de alta precisión (`InvolvedDeflects` + cadencia dinámica)**
+  - Sigue activo incluso en los frames alternados cuando `target` cambia al rival; filtra falsos positivos ignorando duelos lejanos del mapa (`ParrySuccessAll` global), mide el intervalo real entre golpes en los que participas (`lastGap <= 0.34s` / `pairSpan3 <= 0.62s`), usa histéresis anti-rebote (`ClashUntil`) y adapta la frecuencia automáticamente entre `24 Hz` y tu `Spam Rate` según velocidad y distancia. La barra inferior muestra `AUTO CLASH · XX Hz (Xm)`.
 - **Aim & Curve Control (`Silent Remote` o `Smooth Flick`)**
   - 8 estilos (`Smart Curve` que curva en contra del strafe enemigo con elevación proporcional a la distancia, `Straight`, `High Up`, `Down` con límite anti-suelo, `Left`, `Right`, `Backwards`, `Random`), leve predicción de movimiento enemigo y prioridad sobre rivales en enfriamiento (`ParryHighlight`).
 - **Player ESP limpio y estabilizado Post-Cámara**
