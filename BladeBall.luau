@@ -676,7 +676,16 @@ local function computeCurveCFrame(cam: Camera, myRoot: BasePart): CFrame
     end
 
     local camPos = cam.CFrame.Position
-    local toEnemy = eRoot.Position - camPos
+    -- Mild target velocity lead so outgoing curves stay sharp against moving/strafing opponents
+    local eVel = eRoot.AssemblyLinearVelocity
+    if eVel.X ~= eVel.X or eVel.Magnitude > 180 then
+        eVel = Vector3.zero
+    end
+    local rawDist = math.max((eRoot.Position - camPos).Magnitude, 1)
+    local leadSec = math.clamp(rawDist / 380, 0.02, 0.16)
+    local aimTargetPos = eRoot.Position + Vector3.new(eVel.X, eVel.Y * 0.35, eVel.Z) * leadSec
+
+    local toEnemy = aimTargetPos - camPos
     local dist = math.max(toEnemy.Magnitude, 1)
     local fwd = toEnemy / dist
     local right = fwd:Cross(Vector3.new(0, 1, 0))
@@ -688,32 +697,46 @@ local function computeCurveCFrame(cam: Camera, myRoot: BasePart): CFrame
 
     local str = math.clamp(Config.Curve.Strength, 0.05, 2.5)
     local lift = math.clamp(Config.Curve.UpwardLift, -40, 130)
+    local liftRatio = lift / 60
     local style = Config.Curve.Style
 
-    local aimVec = fwd * dist + Vector3.new(0, (lift / 60) * dist * 0.35, 0)
+    local aimVec = fwd * dist + Vector3.new(0, dist * liftRatio * 0.35, 0)
     if style == "Smart Curve" then
-        local sign = ((math.floor(os.clock() * 3) + math.floor(eRoot.Position.X)) % 2 == 0) and 1 or -1
-        local closeBoost = (dist < 28) and 1.35 or 0.78
-        aimVec = fwd * dist
-            + right * (sign * dist * 0.46 * str * closeBoost)
-            + Vector3.new(0, math.max(lift, 26) * 0.45 * str, 0)
+        -- Side selection bends opposite to opponent strafe velocity so curves catch them crossing back
+        local latSpeed = eVel:Dot(right)
+        local sign: number
+        if math.abs(latSpeed) > 6 then
+            sign = (latSpeed > 0) and -1 or 1
+        else
+            sign = ((math.floor(os.clock() * 2.5) + math.floor(eRoot.Position.X)) % 2 == 0) and 1 or -1
+        end
+        local closeAlpha = math.clamp(1 - (dist - 14) / 48, 0, 1)
+        local sideFactor = (0.48 + 0.36 * closeAlpha) * str
+        local upFactor = math.max(liftRatio, 0.28 + 0.34 * closeAlpha) * str
+        aimVec = fwd * dist + right * (sign * dist * sideFactor) + Vector3.new(0, dist * upFactor, 0)
     elseif style == "High Up" then
-        aimVec = fwd * dist + Vector3.new(0, dist * 0.85 * str + lift, 0)
+        aimVec = fwd * dist + Vector3.new(0, dist * (0.78 * str + math.max(liftRatio, 0.15)), 0)
     elseif style == "Down" then
-        aimVec = fwd * dist - Vector3.new(0, dist * 0.65 * str, 0)
+        -- Clamp downward dip near ground level so close-range balls deflect hard instead of stalling into floor
+        local groundClear = math.clamp((myRoot.Position.Y - 3) / math.max(dist, 4), 0.12, 0.68)
+        aimVec = fwd * dist - Vector3.new(0, dist * math.min(0.62 * str, groundClear + 0.18), 0)
     elseif style == "Left" then
-        aimVec = fwd * dist - right * (dist * 0.75 * str) + Vector3.new(0, lift * 0.25, 0)
+        aimVec = fwd * dist - right * (dist * 0.78 * str) + Vector3.new(0, dist * liftRatio * 0.28, 0)
     elseif style == "Right" then
-        aimVec = fwd * dist + right * (dist * 0.75 * str) + Vector3.new(0, lift * 0.25, 0)
+        aimVec = fwd * dist + right * (dist * 0.78 * str) + Vector3.new(0, dist * liftRatio * 0.28, 0)
     elseif style == "Backwards" then
-        aimVec = -fwd * dist + Vector3.new(0, lift * 0.35, 0)
+        aimVec = -fwd * dist + Vector3.new(0, dist * math.max(liftRatio * 0.35, 0.12), 0)
     elseif style == "Random" then
-        local ang = math.rad(math.random(-65, 65))
-        local side = right * math.sin(ang) + Vector3.new(0, math.random(5, 45) / 60, 0)
+        local ang = math.rad(math.random(-68, 68))
+        local side = right * math.sin(ang) + Vector3.new(0, math.random(8, 52) / 100, 0)
         aimVec = (fwd * math.cos(ang) + side * str) * dist
     end
 
-    local cf = CFrame.lookAt(camPos, camPos + aimVec)
+    local aimPoint = camPos + aimVec
+    if (aimPoint - camPos).Magnitude < 0.5 then
+        return cam.CFrame
+    end
+    local cf = CFrame.lookAt(camPos, aimPoint)
     LastCurveCFrame = cf
     return cf
 end
@@ -824,13 +847,19 @@ local function fireAbilityAction()
 end
 
 -- ============================================================================
--- 5. SUB-PACKET DEAD-RECKONING BALL TRACKER & QUADRATIC TTI ENGINE
+-- 5. SUB-PACKET DEAD-RECKONING, 3D ANGULAR CURVE TRACKER & QUADRATIC TTI ENGINE
 -- ============================================================================
 type BallTrack = {
     PacketPos: Vector3,
     PacketTime: number,
     LivePos: Vector3,
     Vel: Vector3,
+    PrevVelUnit: Vector3?,
+    AngVel: Vector3,
+    TurnRate: number,
+    PrevDotToMe: number,
+    DotRate: number,
+    LastAngTime: number,
     LastAccelVel: Vector3,
     LastAccelTime: number,
     Accel: Vector3,
@@ -934,16 +963,24 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
     if not rec then
         local toMe = myPos - rawPos
         local d = math.max(toMe.Magnitude, 0.01)
+        local dirMe = toMe / d
+        local vUnit = (trueVel.Magnitude > 3) and trueVel.Unit or nil
         rec = {
             PacketPos = rawPos,
             PacketTime = now,
             LivePos = rawPos,
             Vel = trueVel,
+            PrevVelUnit = vUnit,
+            AngVel = Vector3.zero,
+            TurnRate = 0,
+            PrevDotToMe = vUnit and vUnit:Dot(dirMe) or 0,
+            DotRate = 0,
+            LastAngTime = now,
             LastAccelVel = trueVel,
             LastAccelTime = now,
             Accel = Vector3.zero,
             Speed = trueVel.Magnitude,
-            ApproachVel = trueVel:Dot(toMe / d),
+            ApproachVel = trueVel:Dot(dirMe),
             LastTargetName = curTarget,
             LastSourceName = curSource,
             ParriedVolley = false,
@@ -969,14 +1006,20 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
         end
 
         rec.Accel = Vector3.zero
+        rec.AngVel = Vector3.zero
+        rec.TurnRate = 0
+        rec.DotRate = 0
         rec.LastAccelVel = trueVel
         rec.LastAccelTime = now
+        rec.LastAngTime = now
+        rec.PrevVelUnit = (trueVel.Magnitude > 3) and trueVel.Unit or nil
 
         local toMe = myPos - rawPos
         if toMe.Magnitude > 0.5 and trueVel.Magnitude > 8 then
             local dot = trueVel.Unit:Dot(toMe.Unit)
-            if dot < 0.72 then
-                rec.CurvedUntil = now + 0.13
+            rec.PrevDotToMe = dot
+            if dot < 0.78 then
+                rec.CurvedUntil = now + 0.22
             end
         end
         rec.LastTargetName = curTarget
@@ -997,8 +1040,45 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
         and trueVel.Unit:Dot(rec.Vel.Unit)
         or 1
     local nextVel = (dotPrev < 0.65) and trueVel or rec.Vel:Lerp(trueVel, 0.78)
+    local nextSpeed = nextVel.Magnitude
 
-    -- Compute acceleration strictly from authoritative velocity history (immune to packet position steps!)
+    -- 3D angular turn vector (captures horizontal Left/Right curves AND vertical High-Up/Downward dive arcs!)
+    local angDt = now - rec.LastAngTime
+    if angDt >= 0.020 then
+        local toMeRaw = myPos - rawPos
+        local curDot = (nextSpeed > 4 and toMeRaw.Magnitude > 0.5) and (nextVel / nextSpeed):Dot(toMeRaw.Unit) or rec.PrevDotToMe
+        local rawDotRate = math.clamp((curDot - rec.PrevDotToMe) / angDt, -8, 8)
+        rec.DotRate = rec.DotRate + (rawDotRate - rec.DotRate) * 0.45
+        rec.PrevDotToMe = curDot
+
+        if nextSpeed > 6 and rec.PrevVelUnit ~= nil then
+            local curUnit = nextVel / nextSpeed
+            local cosA = math.clamp(rec.PrevVelUnit:Dot(curUnit), -1, 1)
+            local angle = math.acos(cosA)
+            if angle > 0.004 and angle < 1.35 then
+                local axis = rec.PrevVelUnit:Cross(curUnit)
+                if axis.Magnitude > 1e-4 then
+                    local rawOmega = axis.Unit * math.clamp(angle / angDt, 0, 2.8)
+                    rec.AngVel = rec.AngVel:Lerp(rawOmega, 0.42)
+                end
+            elseif angle >= 1.35 then
+                rec.AngVel = Vector3.zero
+            else
+                rec.AngVel = rec.AngVel * 0.72
+            end
+            rec.PrevVelUnit = curUnit
+        else
+            rec.AngVel = rec.AngVel * 0.5
+            rec.PrevVelUnit = (nextSpeed > 6) and (nextVel / nextSpeed) or nil
+        end
+        rec.TurnRate = rec.AngVel.Magnitude
+        rec.LastAngTime = now
+        if rec.TurnRate > 0.55 then
+            rec.CurvedUntil = math.max(rec.CurvedUntil, now + 0.14)
+        end
+    end
+
+    -- Compute linear acceleration strictly from authoritative velocity history (immune to packet position steps!)
     local accDt = now - rec.LastAccelTime
     if accDt >= 0.028 then
         if dotPrev < 0.60 then
@@ -1014,18 +1094,66 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
         rec.LastAccelTime = now
     end
 
-    -- Sub-packet dead-reckoning bridges the 50-65ms server replication gap cleanly
+    -- Curved sub-packet dead-reckoning bridges the 50-65ms server replication gap along the true arc
     local staleDt = math.clamp(now - rec.PacketTime, 0, 0.068)
-    local livePos = rawPos + nextVel * staleDt
+    local liveVel = nextVel
+    if rec.TurnRate > 0.25 and staleDt > 0.003 then
+        local halfOmega = rec.AngVel * (staleDt * 0.5)
+        liveVel = nextVel + halfOmega:Cross(nextVel)
+    end
+    local livePos = rawPos + liveVel * staleDt
 
     local toPlayer = myPos - livePos
     local d = math.max(toPlayer.Magnitude, 0.01)
 
     rec.LivePos = livePos
     rec.Vel = nextVel
-    rec.Speed = nextVel.Magnitude
+    rec.Speed = nextSpeed
     rec.ApproachVel = nextVel:Dot(toPlayer / d)
     return rec
+end
+
+-- Simulates curved 3D ball trajectory relative to moving player to catch late-breaking Left/Right/Up/Down curves
+local function simulateCurvedIntercept(
+    toBall: Vector3,
+    ballVel: Vector3,
+    myVel: Vector3,
+    angVel: Vector3,
+    linAccel: Vector3,
+    contactRadius: number,
+    horizon: number
+): (number, number)
+    local steps = 6
+    local dt = math.clamp(horizon, 0.04, 0.45) / steps
+    local pRel = toBall
+    local vBall = ballVel
+    local minDist = pRel.Magnitude
+    local hitTime = math.huge
+    local prevDist = minDist
+    local angDamp = math.min(angVel.Magnitude, 2.6)
+    local effOmega = (angVel.Magnitude > 0.05) and (angVel.Unit * angDamp) or Vector3.zero
+
+    for i = 1, steps do
+        -- Rotate velocity vector around 3D turn axis + mild damped speed growth
+        if effOmega ~= Vector3.zero then
+            local vMid = vBall + effOmega:Cross(vBall) * (dt * 0.5)
+            vBall = vMid + effOmega:Cross(vMid) * (dt * 0.5)
+        end
+        vBall = vBall + linAccel * (dt * 0.45)
+        local vRel = vBall - myVel
+        pRel = pRel + vRel * dt
+        local curDist = pRel.Magnitude
+        if curDist < minDist then
+            minDist = curDist
+        end
+        if hitTime == math.huge and curDist <= contactRadius then
+            local gap = math.max(prevDist - curDist, 0.01)
+            local frac = math.clamp((prevDist - contactRadius) / gap, 0, 1)
+            hitTime = (i - 1 + frac) * dt
+        end
+        prevDist = curDist
+    end
+    return hitTime, minDist
 end
 
 local function solveQuadraticTTI(distance: number, approachVel: number, approachAccel: number): number
@@ -1247,7 +1375,7 @@ TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 12
 TitleLbl.TextColor3 = THEME.TextPrimary
 TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
-TitleLbl.Text = "DELTA · Blade Ball v1.3"
+TitleLbl.Text = "DELTA · Blade Ball v1.4"
 TitleLbl.Parent = Header
 
 local TabHolder = Instance.new("Frame")
@@ -2023,20 +2151,36 @@ local function stepParryCombat()
 
             local effectiveClosingVel = math.max(relApproachVel, track.ApproachVel * 0.35)
             local dampedAccel = appAccel * accelWeight
-            local tti = solveQuadraticTTI(effDist, effectiveClosingVel, dampedAccel)
+            local linearTti = solveQuadraticTTI(effDist, effectiveClosingVel, dampedAccel)
+
+            -- Relative straight CPA + 3D Curved-Arc Intercept (detects sideways & vertical High-Up/Downward curves!)
+            local relVelSq = relVel:Dot(relVel)
+            local cpaTime = (relSpeed > 2 and relVelSq > 1)
+                and math.clamp(-(toBall:Dot(relVel)) / relVelSq, 0, math.min(triggerLimit + 0.06, 0.40))
+                or 0
+            local cpaDist = (toBall + relVel * cpaTime).Magnitude
+
+            local isCurvingNow = (track.TurnRate > 0.38) or (now < track.CurvedUntil) or (relDotInward < 0.80)
+            local curvedTti, curvedMinDist = math.huge, cpaDist
+            if isCurvingNow then
+                curvedTti, curvedMinDist = simulateCurvedIntercept(
+                    toBall,
+                    track.Vel,
+                    myVel,
+                    track.AngVel,
+                    track.Accel * accelWeight,
+                    contactRadius,
+                    math.min(triggerLimit + 0.16, 0.42)
+                )
+            end
+            local tti = (curvedTti < linearTti) and curvedTti or linearTti
+            local effCpaDist = isCurvingNow and math.min(cpaDist, curvedMinDist) or cpaDist
 
             -- Exact 3D distance at which the ball crosses into the sword strike window
             local forwardClosing = math.max(effectiveClosingVel, 0)
             local accelTerm = 0.5 * math.max(dampedAccel, 0) * triggerLimit * triggerLimit
             local reqRadius = math.clamp(contactRadius + forwardClosing * triggerLimit + accelTerm, 13.5, 260)
             local ringRadius = math.clamp(contactRadius + math.max(relApproachVel, track.Speed * 0.78) * triggerLimit + accelTerm * 0.5, 13.5, 260)
-
-            -- Relative Closest Point of Approach (CPA) accounts for lateral player strafing & walking
-            local relVelSq = relVel:Dot(relVel)
-            local cpaTime = (relSpeed > 2 and relVelSq > 1)
-                and math.clamp(-(toBall:Dot(relVel)) / relVelSq, 0, math.min(triggerLimit + 0.05, 0.38))
-                or 0
-            local cpaDist = (toBall + relVel * cpaTime).Magnitude
 
             if relevant and tti < primaryTTI then
                 primaryTTI = tti
@@ -2058,14 +2202,17 @@ local function stepParryCombat()
             end
 
             if parryActive and relevant and (track.Speed > 1.5 or relSpeed > 4.0) then
-                -- Distance-scaled Anti-Curve filter: stricter at long range, instant guarantee inside criticalTime
+                -- Curve-aware Anti-Curve guard: holds wide fake loops until DotRate bends inward or ball nears criticalTime
                 local criticalTime = math.max(effectivePing + 0.068, 0.088)
                 local curveSafe = true
                 if Config.Parry.AntiCurve and tti > criticalTime then
-                    local cpaAllowance = math.max(contactRadius + 8.5 + farAlpha * 5.0, reqRadius * 0.52)
-                    if now < track.CurvedUntil and relDotInward < Config.Parry.CurveSensitivity then
+                    local cpaAllowance = math.max(contactRadius + 7.5 + farAlpha * 4.5, reqRadius * 0.48)
+                    local bendingAway = (track.DotRate <= 0.08)
+                    if isCurvingNow and bendingAway and effCpaDist > cpaAllowance and relDotInward < Config.Parry.CurveSensitivity then
                         curveSafe = false
-                    elseif cpaDist > cpaAllowance and relDotInward < (Config.Parry.CurveSensitivity * (0.82 + 0.12 * farAlpha)) then
+                    elseif now < track.CurvedUntil and bendingAway and relDotInward < Config.Parry.CurveSensitivity then
+                        curveSafe = false
+                    elseif effCpaDist > (cpaAllowance + 2.0) and relDotInward < (Config.Parry.CurveSensitivity * (0.82 + 0.12 * farAlpha)) then
                         curveSafe = false
                     end
                 end
@@ -2094,8 +2241,11 @@ local function stepParryCombat()
                         track.ParriedVolley = true
                     end
                 elseif not track.ParriedVolley and curveSafe then
-                    local inStrikeDist = (dist <= reqRadius) and (relDotInward >= (0.50 + 0.12 * farAlpha))
-                    if tti <= triggerLimit or inStrikeDist or (effDist <= 3.5 and (relApproachVel > 2 or track.ApproachVel > 4)) then
+                    -- Never fire on straight distance alone while a curved ball is still swinging sideways/outward
+                    local straightAlign = (not isCurvingNow) and (relDotInward >= (0.58 + 0.12 * farAlpha))
+                    local inStrikeDist = (dist <= reqRadius) and (straightAlign or (curvedTti <= triggerLimit))
+                    local closeGuarantee = (effDist <= 4.2 and (relApproachVel > 1 or track.ApproachVel > 3 or curvedMinDist <= contactRadius + 2.0))
+                    if tti <= triggerLimit or inStrikeDist or closeGuarantee then
                         fireParryAction(cam, lpRoot, false)
                         track.ParryFiredAt = now
                         track.ParriedVolley = true
@@ -2215,8 +2365,21 @@ local function stepVisualsAndEsp(dt: number)
         local renderBallPos = (primaryVisPart and primaryVisPart.Parent) and primaryVisPart.Position or primaryTrack.LivePos
         local bSp, bOn = cam:WorldToViewportPoint(renderBallPos)
         if Config.Visuals.BallTrajectory and bSp.Z > 0.35 and primaryTrack.Speed > 3 then
-            local horizon = math.clamp(math.min(primaryTTI, 0.32), 0.08, 0.32)
-            local endPos = renderBallPos + primaryTrack.Vel * horizon + primaryTrack.Accel * (0.5 * horizon * horizon)
+            local horizon = math.clamp(math.min(primaryTTI, 0.34), 0.08, 0.34)
+            local endPos = primaryTrack.LivePos
+            local simVel = primaryTrack.Vel
+            local simOmega = (primaryTrack.TurnRate > 0.20)
+                and (primaryTrack.AngVel.Unit * math.min(primaryTrack.TurnRate, 2.6))
+                or Vector3.zero
+            local subDt = horizon / 4
+            for _ = 1, 4 do
+                if simOmega ~= Vector3.zero then
+                    local vMid = simVel + simOmega:Cross(simVel) * (subDt * 0.5)
+                    simVel = vMid + simOmega:Cross(vMid) * (subDt * 0.5)
+                end
+                simVel = simVel + primaryTrack.Accel * (subDt * 0.45)
+                endPos = endPos + simVel * subDt
+            end
             local eSp = cam:WorldToViewportPoint(endPos)
             if eSp.Z > 0.35 then
                 if BallTrajLine then
@@ -2243,7 +2406,8 @@ local function stepVisualsAndEsp(dt: number)
             if Config.Visuals.BallTelemetry and bOn and bSp.Z > 0.35 then
                 local ttiStr = (primaryTTI < 10) and string.format("%.2fs", primaryTTI) or "--"
                 local distStr = (FrameState.PrimaryDist < 500) and string.format("%.0f/%.0fm", FrameState.PrimaryDist, primaryReqRadius) or "--"
-                BallInfoTxt.Text = string.format("%s · %.0f st/s · %s", distStr, primaryTrack.Speed, ttiStr)
+                local curveTag = (primaryTrack.TurnRate > 0.45) and " [CRV]" or ""
+                BallInfoTxt.Text = string.format("%s · %.0f st/s · %s%s", distStr, primaryTrack.Speed, ttiStr, curveTag)
                 BallInfoTxt.Color = primaryTargeted and ((FrameState.PrimaryDist <= primaryReqRadius * 1.18) and THEME.Danger or THEME.Warn) or THEME.TextPrimary
                 BallInfoTxt.Position = Vector2.new(math.floor(bSp.X + 0.5), math.floor(bSp.Y - 22 + 0.5))
                 BallInfoTxt.Visible = true
