@@ -1247,7 +1247,7 @@ TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 12
 TitleLbl.TextColor3 = THEME.TextPrimary
 TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
-TitleLbl.Text = "DELTA · Blade Ball v1.1"
+TitleLbl.Text = "DELTA · Blade Ball v1.2"
 TitleLbl.Parent = Header
 
 local TabHolder = Instance.new("Frame")
@@ -1899,6 +1899,7 @@ end)
 local lastSpamTick = 0
 local lastFollowTick = 0
 local lastStatsTick = 0
+local smoothedMyVel = Vector3.zero
 local fpsAcc, fpsFrames = 0, 0
 local activeBallTargetNames: { [string]: boolean } = {}
 local FrameState = {
@@ -1958,6 +1959,17 @@ local function stepParryCombat()
 
     if lpAlive and lpRoot and inMatch then
         local myPos = lpRoot.Position
+        local rawMyVel = lpRoot.AssemblyLinearVelocity
+        if rawMyVel.X ~= rawMyVel.X or rawMyVel.Magnitude > 220 then
+            rawMyVel = Vector3.zero
+        end
+        if smoothedMyVel.Magnitude > 2 and rawMyVel.Magnitude > 2 and rawMyVel.Unit:Dot(smoothedMyVel.Unit) < 0.5 then
+            smoothedMyVel = rawMyVel
+        else
+            smoothedMyVel = smoothedMyVel:Lerp(rawMyVel, 0.72)
+        end
+        local myVel = smoothedMyVel
+
         for _, entry in ipairs(balls) do
             local inst, part = entry.Inst, entry.Part
             local track = sampleBallKinematics(inst, part, myPos, now)
@@ -1979,31 +1991,39 @@ local function stepParryCombat()
             local dirToBall = (dist > 0.01) and (toBall / dist) or Vector3.new(0, 0, -1)
             local dotInward = (track.Speed > 2) and track.Vel.Unit:Dot(-dirToBall) or 0
 
-            -- Reset volley lock as soon as ball moves away after our deflect (Training & Multiball safe)
+            -- Relative kinematics: accurately handles walking toward, away from, jumping, or strafing past the ball
+            local relVel = track.Vel - myVel
+            local relSpeed = relVel.Magnitude
+            local relApproachVel = relVel:Dot(-dirToBall)
+            local relDotInward = (relSpeed > 1.5) and relVel.Unit:Dot(-dirToBall) or dotInward
+
+            -- Reset volley lock as soon as ball itself deflects outward (never falsely triggered by backpedaling!)
             if track.ParriedVolley and dotInward < -0.18 and track.ApproachVel < -6 and (now - track.ParryFiredAt) > 0.05 then
                 track.ParriedVolley = false
             end
 
             local isTargeted = BB.IsBallTargetingPlayer(inst, part, LocalPlayer, lpChar)
-            local softApproach = (not Config.Parry.RequireTargetLock or entry.IsTraining) and (dotInward >= 0.85 and track.ApproachVel > 12)
+            local softApproach = (not Config.Parry.RequireTargetLock or entry.IsTraining) and (relDotInward >= 0.85 and relApproachVel > 12)
             local relevant = isTargeted or softApproach
 
-            -- Calibrated sword parry contact envelope + quadratic TTI along dead-reckoned trajectory
+            -- Calibrated sword parry contact envelope + quadratic TTI using true relative closing speed
             local appAccel = track.Accel:Dot(-dirToBall)
             local rangeBonus = (LocalPlayer:GetAttribute("IncreasedParryRangeEnabled") == true) and 1.25 or 0
             local hitBoxPad = 5.4 + rangeBonus + part.Size.Magnitude * 0.25
             local effDist = math.max(dist - hitBoxPad, 0)
-            local tti = solveQuadraticTTI(effDist, track.ApproachVel, appAccel)
+            local effectiveClosingVel = math.max(relApproachVel, track.ApproachVel * 0.35)
+            local tti = solveQuadraticTTI(effDist, effectiveClosingVel, appAccel)
 
             local offsetSec = Config.Parry.TimingOffsetMs / 1000
             local triggerLimit = math.clamp(Config.Parry.TriggerWindowSec + pingSec + offsetSec, 0.04, 0.62)
-            local reqRadius = math.clamp(hitBoxPad + math.max(track.ApproachVel, track.Speed * 0.82) * triggerLimit, 14.5, 250)
+            local reqRadius = math.clamp(hitBoxPad + math.max(relApproachVel, track.Speed * 0.78) * triggerLimit, 14.5, 250)
 
-            -- Closest Point of Approach (CPA) over arrival horizon
-            local cpaTime = (track.Speed > 2)
-                and math.clamp(-(toBall:Dot(track.Vel)) / (track.Vel:Dot(track.Vel)), 0, math.min(triggerLimit + 0.05, 0.38))
+            -- Relative Closest Point of Approach (CPA) accounts for lateral player strafing & walking
+            local relVelSq = relVel:Dot(relVel)
+            local cpaTime = (relSpeed > 2 and relVelSq > 1)
+                and math.clamp(-(toBall:Dot(relVel)) / relVelSq, 0, math.min(triggerLimit + 0.05, 0.38))
                 or 0
-            local cpaDist = (toBall + track.Vel * cpaTime).Magnitude
+            local cpaDist = (toBall + relVel * cpaTime).Magnitude
 
             if relevant and tti < primaryTTI then
                 primaryTTI = tti
@@ -2024,14 +2044,14 @@ local function stepParryCombat()
                 primaryTargeted = isTargeted
             end
 
-            if parryActive and relevant and track.Speed > 1.5 then
-                -- Speed-proportional Anti-Curve filter: waits out wide fake curves, guaranteed parry before criticalTime
+            if parryActive and relevant and (track.Speed > 1.5 or relSpeed > 4.0) then
+                -- Speed-proportional Anti-Curve filter using relative inward trajectory
                 local criticalTime = math.max(pingSec + 0.075, 0.095)
                 local curveSafe = true
                 if Config.Parry.AntiCurve and tti > criticalTime then
-                    if now < track.CurvedUntil and dotInward < Config.Parry.CurveSensitivity then
+                    if now < track.CurvedUntil and relDotInward < Config.Parry.CurveSensitivity then
                         curveSafe = false
-                    elseif cpaDist > math.max(hitBoxPad + 11.5, reqRadius * 0.58) and dotInward < (Config.Parry.CurveSensitivity * 0.85) then
+                    elseif cpaDist > math.max(hitBoxPad + 11.5, reqRadius * 0.58) and relDotInward < (Config.Parry.CurveSensitivity * 0.85) then
                         curveSafe = false
                     end
                 end
@@ -2045,11 +2065,11 @@ local function stepParryCombat()
                 local spamHold = isBindDown(Config.Parry.SpamKey) or ToggleStates.Spam
                 local rapidBallDeflects = (#track.DeflectHistory >= 2 and (now - track.DeflectHistory[#track.DeflectHistory]) < 0.34)
                 local rapidGlobalDeflects = (#NativeDispatch.GlobalDeflectTimes >= 3 and (now - NativeDispatch.GlobalDeflectTimes[#NativeDispatch.GlobalDeflectTimes]) < 0.32)
-                local clashDistCap = Config.Parry.SpamDistance + math.clamp(track.Speed * 0.045, 0, 24)
+                local clashDistCap = Config.Parry.SpamDistance + math.clamp(math.max(track.Speed, relSpeed) * 0.045, 0, 24)
                 local autoClash = Config.Parry.AutoSpam
                     and nearestEnemyDist <= clashDistCap
                     and dist <= (clashDistCap + 6)
-                    and ((rapidBallDeflects or rapidGlobalDeflects) or (nearestEnemyDist <= 19 and track.Speed >= 55))
+                    and ((rapidBallDeflects or rapidGlobalDeflects) or (nearestEnemyDist <= 19 and (track.Speed >= 55 or relApproachVel >= 55)))
 
                 if spamHold or autoClash then
                     local spamPeriod = 1 / math.clamp(Config.Parry.SpamRateHz, 15, 60)
@@ -2060,7 +2080,7 @@ local function stepParryCombat()
                         track.ParriedVolley = true
                     end
                 elseif not track.ParriedVolley and curveSafe then
-                    if tti <= triggerLimit or (effDist <= 3.5 and track.ApproachVel > 4) then
+                    if tti <= triggerLimit or (effDist <= 3.5 and (relApproachVel > 2 or track.ApproachVel > 4)) then
                         fireParryAction(cam, lpRoot, false)
                         track.ParryFiredAt = now
                         track.ParriedVolley = true
