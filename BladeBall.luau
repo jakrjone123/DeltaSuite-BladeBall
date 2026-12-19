@@ -1393,7 +1393,7 @@ TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 12
 TitleLbl.TextColor3 = THEME.TextPrimary
 TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
-TitleLbl.Text = "DELTA · Blade Ball v1.5"
+TitleLbl.Text = "DELTA · Blade Ball v1.6"
 TitleLbl.Parent = Header
 
 local TabHolder = Instance.new("Frame")
@@ -2156,6 +2156,9 @@ local function stepParryCombat()
             local relSpeed = relVel.Magnitude
             local relApproachVel = relVel:Dot(-dirToBall)
             local relDotInward = (relSpeed > 1.5) and relVel.Unit:Dot(-dirToBall) or dotInward
+            local recedingSpeed = math.max(0, -myVel:Dot(dirToBall))
+            -- While running away/backpedaling, trust the ball's own inward vector so relDotInward flipping negative never blocks a real parry!
+            local alignDot = (recedingSpeed > 4 and dotInward > relDotInward) and dotInward or relDotInward
 
             -- Reset volley lock as soon as ball itself deflects outward (never falsely triggered by backpedaling!)
             if track.ParriedVolley and dotInward < -0.18 and track.ApproachVel < -6 and (now - track.ParryFiredAt) > 0.05 then
@@ -2163,15 +2166,16 @@ local function stepParryCombat()
             end
 
             local isTargeted = BB.IsBallTargetingPlayer(inst, part, LocalPlayer, lpChar)
-            local softApproach = (not Config.Parry.RequireTargetLock or entry.IsTraining) and (relDotInward >= 0.85 and relApproachVel > 12)
+            local softApproach = (not Config.Parry.RequireTargetLock or entry.IsTraining) and (alignDot >= 0.85 and (relApproachVel > 12 or track.ApproachVel > 16))
             local relevant = isTargeted or softApproach
 
-            -- Distance-adaptive contact envelope & near/mid/far quadratic intercept solver
+            -- Distance-adaptive contact envelope + server hurtbox lag compensation while walking backwards
             local appAccel = track.Accel:Dot(-dirToBall)
             local ballRadius = math.max(part.Size.X, part.Size.Y, part.Size.Z) * 0.5
             local rangeBonus = (LocalPlayer:GetAttribute("IncreasedParryRangeEnabled") == true) and 1.25 or 0
             local contactRadius = 5.4 + rangeBonus + ballRadius
-            local effDist = math.max(dist - contactRadius, 0)
+            local backpedalLagPad = recedingSpeed * math.clamp(pingSec * 0.55, 0.015, 0.075)
+            local effDist = math.max(dist - contactRadius - backpedalLagPad, 0)
 
             -- Continuous near (<=18m) -> far (>=70m) interpolation prevents early swings far out & late swings up close
             local farAlpha = math.clamp((dist - 18) / 52, 0, 1)
@@ -2181,7 +2185,9 @@ local function stepParryCombat()
             local offsetSec = Config.Parry.TimingOffsetMs / 1000
             local triggerLimit = math.clamp(baseWindow + effectivePing + offsetSec, 0.04, 0.62)
 
-            local effectiveClosingVel = math.max(relApproachVel, track.ApproachVel * 0.35)
+            -- Floor closing speed during backpedaling so a homing ball closing onto your lagged server hitbox never triggers late
+            local closingFloor = (recedingSpeed > 4) and (track.ApproachVel * 0.78) or (track.ApproachVel * 0.35)
+            local effectiveClosingVel = math.max(relApproachVel, closingFloor)
             local dampedAccel = appAccel * accelWeight
             local linearTti = solveQuadraticTTI(effDist, effectiveClosingVel, dampedAccel)
 
@@ -2192,27 +2198,27 @@ local function stepParryCombat()
                 or 0
             local cpaDist = (toBall + relVel * cpaTime).Magnitude
 
-            local isCurvingNow = (track.TurnRate > 0.38) or (now < track.CurvedUntil) or (relDotInward < 0.80)
+            local isCurvingNow = (track.TurnRate > 0.38) or (now < track.CurvedUntil) or (alignDot < 0.80)
             local curvedTti, curvedMinDist = math.huge, cpaDist
             if isCurvingNow then
                 curvedTti, curvedMinDist = simulateCurvedIntercept(
                     toBall,
                     track.Vel,
-                    myVel,
+                    (recedingSpeed > 4) and (myVel * 0.35) or myVel,
                     track.AngVel,
                     track.Accel * accelWeight,
-                    contactRadius,
+                    contactRadius + backpedalLagPad,
                     math.min(triggerLimit + 0.16, 0.42)
                 )
             end
             local tti = (curvedTti < linearTti) and curvedTti or linearTti
             local effCpaDist = isCurvingNow and math.min(cpaDist, curvedMinDist) or cpaDist
 
-            -- Exact 3D distance at which the ball crosses into the sword strike window
+            -- Exact 3D distance at which the ball crosses into the sword strike window (includes trailing server hurtbox pad)
             local forwardClosing = math.max(effectiveClosingVel, 0)
             local accelTerm = 0.5 * math.max(dampedAccel, 0) * triggerLimit * triggerLimit
-            local reqRadius = math.clamp(contactRadius + forwardClosing * triggerLimit + accelTerm, 13.5, 260)
-            local ringRadius = math.clamp(contactRadius + math.max(relApproachVel, track.Speed * 0.78) * triggerLimit + accelTerm * 0.5, 13.5, 260)
+            local reqRadius = math.clamp(contactRadius + backpedalLagPad + forwardClosing * triggerLimit + accelTerm, 14.0, 260)
+            local ringRadius = math.clamp(contactRadius + backpedalLagPad + math.max(effectiveClosingVel, track.Speed * 0.78) * triggerLimit + accelTerm * 0.5, 14.0, 260)
 
             if relevant and tti < primaryTTI then
                 primaryTTI = tti
@@ -2288,13 +2294,13 @@ local function stepParryCombat()
                 local criticalTime = math.max(effectivePing + 0.068, 0.088)
                 local curveSafe = true
                 if Config.Parry.AntiCurve and tti > criticalTime then
-                    local cpaAllowance = math.max(contactRadius + 7.5 + farAlpha * 4.5, reqRadius * 0.48)
+                    local cpaAllowance = math.max(contactRadius + backpedalLagPad + 7.5 + farAlpha * 4.5, reqRadius * 0.48)
                     local bendingAway = (track.DotRate <= 0.08)
-                    if isCurvingNow and bendingAway and effCpaDist > cpaAllowance and relDotInward < Config.Parry.CurveSensitivity then
+                    if isCurvingNow and bendingAway and effCpaDist > cpaAllowance and alignDot < Config.Parry.CurveSensitivity then
                         curveSafe = false
-                    elseif now < track.CurvedUntil and bendingAway and relDotInward < Config.Parry.CurveSensitivity then
+                    elseif now < track.CurvedUntil and bendingAway and alignDot < Config.Parry.CurveSensitivity then
                         curveSafe = false
-                    elseif effCpaDist > (cpaAllowance + 2.0) and relDotInward < (Config.Parry.CurveSensitivity * (0.82 + 0.12 * farAlpha)) then
+                    elseif effCpaDist > (cpaAllowance + 2.0) and alignDot < (Config.Parry.CurveSensitivity * (0.82 + 0.12 * farAlpha)) then
                         curveSafe = false
                     end
                 end
@@ -2306,9 +2312,9 @@ local function stepParryCombat()
 
                 if not track.ParriedVolley and curveSafe then
                     -- Never fire on straight distance alone while a curved ball is still swinging sideways/outward
-                    local straightAlign = (not isCurvingNow) and (relDotInward >= (0.58 + 0.12 * farAlpha))
+                    local straightAlign = (not isCurvingNow) and (alignDot >= (0.58 + 0.12 * farAlpha))
                     local inStrikeDist = (dist <= reqRadius) and (straightAlign or (curvedTti <= triggerLimit))
-                    local closeGuarantee = (effDist <= 4.2 and (relApproachVel > 1 or track.ApproachVel > 3 or curvedMinDist <= contactRadius + 2.0))
+                    local closeGuarantee = (effDist <= 5.2 and (isTargeted or dotInward > 0.30) and (dotInward > 0.25 or track.ApproachVel > 2 or relApproachVel > 1 or curvedMinDist <= contactRadius + backpedalLagPad + 2.5))
                     if tti <= triggerLimit or inStrikeDist or closeGuarantee then
                         fireParryAction(cam, lpRoot, false)
                         track.ParryFiredAt = now
