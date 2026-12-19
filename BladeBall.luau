@@ -1247,7 +1247,7 @@ TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 12
 TitleLbl.TextColor3 = THEME.TextPrimary
 TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
-TitleLbl.Text = "DELTA · Blade Ball v1.2"
+TitleLbl.Text = "DELTA · Blade Ball v1.3"
 TitleLbl.Parent = Header
 
 local TabHolder = Instance.new("Frame")
@@ -2006,17 +2006,30 @@ local function stepParryCombat()
             local softApproach = (not Config.Parry.RequireTargetLock or entry.IsTraining) and (relDotInward >= 0.85 and relApproachVel > 12)
             local relevant = isTargeted or softApproach
 
-            -- Calibrated sword parry contact envelope + quadratic TTI using true relative closing speed
+            -- Distance-adaptive contact envelope & near/mid/far quadratic intercept solver
             local appAccel = track.Accel:Dot(-dirToBall)
+            local ballRadius = math.max(part.Size.X, part.Size.Y, part.Size.Z) * 0.5
             local rangeBonus = (LocalPlayer:GetAttribute("IncreasedParryRangeEnabled") == true) and 1.25 or 0
-            local hitBoxPad = 5.4 + rangeBonus + part.Size.Magnitude * 0.25
-            local effDist = math.max(dist - hitBoxPad, 0)
-            local effectiveClosingVel = math.max(relApproachVel, track.ApproachVel * 0.35)
-            local tti = solveQuadraticTTI(effDist, effectiveClosingVel, appAccel)
+            local contactRadius = 5.4 + rangeBonus + ballRadius
+            local effDist = math.max(dist - contactRadius, 0)
 
+            -- Continuous near (<=18m) -> far (>=70m) interpolation prevents early swings far out & late swings up close
+            local farAlpha = math.clamp((dist - 18) / 52, 0, 1)
+            local accelWeight = math.clamp(1 - (dist - 32) / 140, 0.32, 1.0)
+            local effectivePing = pingSec * (0.58 + 0.42 * farAlpha)
+            local baseWindow = Config.Parry.TriggerWindowSec * (0.86 + 0.14 * farAlpha)
             local offsetSec = Config.Parry.TimingOffsetMs / 1000
-            local triggerLimit = math.clamp(Config.Parry.TriggerWindowSec + pingSec + offsetSec, 0.04, 0.62)
-            local reqRadius = math.clamp(hitBoxPad + math.max(relApproachVel, track.Speed * 0.78) * triggerLimit, 14.5, 250)
+            local triggerLimit = math.clamp(baseWindow + effectivePing + offsetSec, 0.04, 0.62)
+
+            local effectiveClosingVel = math.max(relApproachVel, track.ApproachVel * 0.35)
+            local dampedAccel = appAccel * accelWeight
+            local tti = solveQuadraticTTI(effDist, effectiveClosingVel, dampedAccel)
+
+            -- Exact 3D distance at which the ball crosses into the sword strike window
+            local forwardClosing = math.max(effectiveClosingVel, 0)
+            local accelTerm = 0.5 * math.max(dampedAccel, 0) * triggerLimit * triggerLimit
+            local reqRadius = math.clamp(contactRadius + forwardClosing * triggerLimit + accelTerm, 13.5, 260)
+            local ringRadius = math.clamp(contactRadius + math.max(relApproachVel, track.Speed * 0.78) * triggerLimit + accelTerm * 0.5, 13.5, 260)
 
             -- Relative Closest Point of Approach (CPA) accounts for lateral player strafing & walking
             local relVelSq = relVel:Dot(relVel)
@@ -2040,24 +2053,25 @@ local function stepParryCombat()
                 primaryVisPart = entry.VisualPart or part
                 primaryTrack = track
                 primaryDist = dist
-                primaryReqRadius = reqRadius
+                primaryReqRadius = ringRadius
                 primaryTargeted = isTargeted
             end
 
             if parryActive and relevant and (track.Speed > 1.5 or relSpeed > 4.0) then
-                -- Speed-proportional Anti-Curve filter using relative inward trajectory
-                local criticalTime = math.max(pingSec + 0.075, 0.095)
+                -- Distance-scaled Anti-Curve filter: stricter at long range, instant guarantee inside criticalTime
+                local criticalTime = math.max(effectivePing + 0.068, 0.088)
                 local curveSafe = true
                 if Config.Parry.AntiCurve and tti > criticalTime then
+                    local cpaAllowance = math.max(contactRadius + 8.5 + farAlpha * 5.0, reqRadius * 0.52)
                     if now < track.CurvedUntil and relDotInward < Config.Parry.CurveSensitivity then
                         curveSafe = false
-                    elseif cpaDist > math.max(hitBoxPad + 11.5, reqRadius * 0.58) and relDotInward < (Config.Parry.CurveSensitivity * 0.85) then
+                    elseif cpaDist > cpaAllowance and relDotInward < (Config.Parry.CurveSensitivity * (0.82 + 0.12 * farAlpha)) then
                         curveSafe = false
                     end
                 end
 
                 -- Re-arm failsafe if ball remains dangerously inbound after cooldown window
-                if track.ParriedVolley and Config.Parry.EmergencyFailsafe and (now - track.ParryFiredAt) > 0.34 and (tti <= criticalTime or effDist <= 13.5) then
+                if track.ParriedVolley and Config.Parry.EmergencyFailsafe and (now - track.ParryFiredAt) > 0.34 and (tti <= criticalTime or effDist <= 12.5) then
                     track.ParriedVolley = false
                 end
 
@@ -2080,13 +2094,14 @@ local function stepParryCombat()
                         track.ParriedVolley = true
                     end
                 elseif not track.ParriedVolley and curveSafe then
-                    if tti <= triggerLimit or (effDist <= 3.5 and (relApproachVel > 2 or track.ApproachVel > 4)) then
+                    local inStrikeDist = (dist <= reqRadius) and (relDotInward >= (0.50 + 0.12 * farAlpha))
+                    if tti <= triggerLimit or inStrikeDist or (effDist <= 3.5 and (relApproachVel > 2 or track.ApproachVel > 4)) then
                         fireParryAction(cam, lpRoot, false)
                         track.ParryFiredAt = now
                         track.ParriedVolley = true
                     end
                 elseif Config.Ability.AutoAbility and track.ParriedVolley and (now - track.ParryFiredAt) < 0.36 then
-                    if Config.Ability.TriggerMode == "Emergency" and tti <= (0.11 + pingSec * 0.5) and dist < 19 then
+                    if Config.Ability.TriggerMode == "Emergency" and tti <= (0.11 + effectivePing * 0.5) and dist < 19 then
                         fireAbilityAction()
                     end
                 end
@@ -2152,7 +2167,12 @@ local function stepVisualsAndEsp(dt: number)
         local targetRad = math.clamp(primaryTrack and primaryReqRadius or 14.5, 11, 95)
         displayRingRadius = displayRingRadius + (targetRad - displayRingRadius) * math.clamp(dt * 18, 0.12, 1.0)
 
-        local rColor = primaryTargeted and THEME.Danger or (parryActive and THEME.Accent or THEME.TextMuted)
+        local rColor: Color3
+        if primaryTargeted then
+            rColor = (FrameState.PrimaryDist <= (primaryReqRadius * 1.18)) and THEME.Danger or THEME.Warn
+        else
+            rColor = parryActive and THEME.Accent or THEME.TextMuted
+        end
         local baseY = lpRoot.Position.Y - 2.7
         local pts2D: { Vector2? } = table.create(segs + 1)
         for i = 0, segs do
@@ -2222,8 +2242,9 @@ local function stepVisualsAndEsp(dt: number)
         if BallInfoTxt then
             if Config.Visuals.BallTelemetry and bOn and bSp.Z > 0.35 then
                 local ttiStr = (primaryTTI < 10) and string.format("%.2fs", primaryTTI) or "--"
-                BallInfoTxt.Text = string.format("%.0f st/s · %s", primaryTrack.Speed, ttiStr)
-                BallInfoTxt.Color = primaryTargeted and THEME.Danger or THEME.TextPrimary
+                local distStr = (FrameState.PrimaryDist < 500) and string.format("%.0f/%.0fm", FrameState.PrimaryDist, primaryReqRadius) or "--"
+                BallInfoTxt.Text = string.format("%s · %.0f st/s · %s", distStr, primaryTrack.Speed, ttiStr)
+                BallInfoTxt.Color = primaryTargeted and ((FrameState.PrimaryDist <= primaryReqRadius * 1.18) and THEME.Danger or THEME.Warn) or THEME.TextPrimary
                 BallInfoTxt.Position = Vector2.new(math.floor(bSp.X + 0.5), math.floor(bSp.Y - 22 + 0.5))
                 BallInfoTxt.Visible = true
             else
