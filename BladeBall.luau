@@ -761,8 +761,8 @@ local function fireParryAction(cam: Camera, myRoot: BasePart, isClashSpam: boole
     if method ~= "Keypress" and (NativeDispatch.BlockBtn or NativeDispatch.SwordsBlockFn) then
         local savedCF = cam.CFrame
         runAtGameIdentity(function()
-            -- In rapid Clash Spam, silently unlock SwordsController's local v5/v7 gate before firing
-            if isClashSpam and NativeDispatch.SwordsCtrl and (now - NativeDispatch.LastNativeFireAt) < 0.48 then
+            -- In Clash Spam, supersonic rallies, or multi-hit Fury slashes, clear local v5/v7 gate so Blade Ball never silently drops a parry
+            if isClashSpam and NativeDispatch.SwordsCtrl and (now - NativeDispatch.LastNativeFireAt) < 0.52 then
                 pcall(NativeDispatch.SwordsCtrl.OnParrySuccess, NativeDispatch.SwordsCtrl, true)
             end
             if curveOn then
@@ -913,11 +913,11 @@ local function readSmoothedPingSec(): number
 end
 
 local function readAuthoritativeWorldVelocity(inst: Instance, part: BasePart): Vector3
-    if inst:GetAttribute("IsInTimeHoleAOE") == true then
+    if inst:GetAttribute("IsInTimeHoleAOE") == true or inst:GetAttribute("Frozen") == true then
         return Vector3.zero
     end
     local asmVel = part.AssemblyLinearVelocity
-    if asmVel.X ~= asmVel.X or asmVel.Magnitude > 3200 then
+    if asmVel.X ~= asmVel.X or asmVel.Magnitude > 5000 then
         asmVel = Vector3.zero
     end
 
@@ -938,16 +938,20 @@ local function readAuthoritativeWorldVelocity(inst: Instance, part: BasePart): V
         end
     end
 
-    if zWorld and (zWorld.X ~= zWorld.X or zWorld.Magnitude > 3200) then
+    if zWorld and (zWorld.X ~= zWorld.X or zWorld.Magnitude > 5000) then
         zWorld = nil
     end
 
     if zWorld and zWorld.Magnitude > 1.5 then
+        local zMag = zWorld.Magnitude
+        -- At supersonic speeds (>= 250 st/s), trust zoomies directly to avoid 1-frame AssemblyLinearVelocity lag
+        if zMag >= 250 then
+            return zWorld
+        end
         if asmVel.Magnitude > 1.5 and zWorld:Dot(asmVel) > 0 then
-            -- Preserve zoomies' authoritative speed magnitude while blending directional smoothness
-            local dir = (zWorld * 0.68 + asmVel * 0.32)
+            local dir = (zWorld * 0.84 + asmVel * 0.16)
             if dir.Magnitude > 0.01 then
-                return dir.Unit * zWorld.Magnitude
+                return dir.Unit * zMag
             end
         end
         return zWorld
@@ -1054,10 +1058,17 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
         rec.PacketTime = now
     end
 
-    local dotPrev = (trueVel.Magnitude > 3 and rec.Vel.Magnitude > 3)
+    local prevMag = rec.Vel.Magnitude
+    local trueMag = trueVel.Magnitude
+    local dotPrev = (trueMag > 3 and prevMag > 3)
         and trueVel.Unit:Dot(rec.Vel.Unit)
         or 1
-    local nextVel = (dotPrev < 0.65) and trueVel or rec.Vel:Lerp(trueVel, 0.78)
+    -- Instant snap on sudden ability speed spikes (Raging Deflection, Force, Pull, unfreeze, Singularity!)
+    local speedBurst = (trueMag > math.max(prevMag * 1.25, prevMag + 45)) or (prevMag < 8 and trueMag > 25)
+    if speedBurst and rec.ParriedVolley and (now - rec.ParryFiredAt) > 0.08 then
+        rec.ParriedVolley = false
+    end
+    local nextVel = (dotPrev < 0.65 or speedBurst or trueMag >= 280) and trueVel or rec.Vel:Lerp(trueVel, 0.84)
     local nextSpeed = nextVel.Magnitude
 
     -- 3D angular turn vector (captures horizontal Left/Right curves AND vertical High-Up/Downward dive arcs!)
@@ -1098,22 +1109,23 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
 
     -- Compute linear acceleration strictly from authoritative velocity history (immune to packet position steps!)
     local accDt = now - rec.LastAccelTime
-    if accDt >= 0.028 then
+    if accDt >= 0.022 then
         if dotPrev < 0.60 then
             rec.Accel = Vector3.zero
         else
             local rawAcc = (nextVel - rec.LastAccelVel) / accDt
-            if rawAcc.Magnitude > 950 then
-                rawAcc = rawAcc.Unit * 950
+            if rawAcc.Magnitude > 2400 then
+                rawAcc = rawAcc.Unit * 2400
             end
-            rec.Accel = rec.Accel:Lerp(rawAcc, 0.35)
+            rec.Accel = rec.Accel:Lerp(rawAcc, (nextSpeed >= 250) and 0.55 or 0.35)
         end
         rec.LastAccelVel = nextVel
         rec.LastAccelTime = now
     end
 
-    -- Curved sub-packet dead-reckoning bridges the 50-65ms server replication gap along the true arc
-    local staleDt = math.clamp(now - rec.PacketTime, 0, 0.068)
+    -- Curved sub-packet dead-reckoning bridges the 50-65ms server replication gap (expanded slightly for supersonic balls)
+    local staleCap = (nextSpeed >= 450) and 0.082 or 0.068
+    local staleDt = math.clamp(now - rec.PacketTime, 0, staleCap)
     local liveVel = nextVel
     if rec.TurnRate > 0.25 and staleDt > 0.003 then
         local halfOmega = rec.AngVel * (staleDt * 0.5)
@@ -1131,7 +1143,7 @@ local function sampleBallKinematics(inst: Instance, part: BasePart, myPos: Vecto
     return rec
 end
 
--- Simulates curved 3D ball trajectory relative to moving player to catch late-breaking Left/Right/Up/Down curves
+-- Anti-tunneling segment-swept curved 3D ball trajectory simulator (impossible for supersonic balls to skip through hitbox!)
 local function simulateCurvedIntercept(
     toBall: Vector3,
     ballVel: Vector3,
@@ -1141,35 +1153,46 @@ local function simulateCurvedIntercept(
     contactRadius: number,
     horizon: number
 ): (number, number)
-    local steps = 6
+    local speed = ballVel.Magnitude
+    local steps = (speed >= 260) and 10 or 6
     local dt = math.clamp(horizon, 0.04, 0.45) / steps
-    local pRel = toBall
+    local pPrev = toBall
     local vBall = ballVel
-    local minDist = pRel.Magnitude
+    local minDist = pPrev.Magnitude
     local hitTime = math.huge
-    local prevDist = minDist
-    local angDamp = math.min(angVel.Magnitude, 2.6)
+    local angDamp = math.min(angVel.Magnitude, 2.8)
     local effOmega = (angVel.Magnitude > 0.05) and (angVel.Unit * angDamp) or Vector3.zero
 
     for i = 1, steps do
-        -- Rotate velocity vector around 3D turn axis + mild damped speed growth
         if effOmega ~= Vector3.zero then
             local vMid = vBall + effOmega:Cross(vBall) * (dt * 0.5)
             vBall = vMid + effOmega:Cross(vMid) * (dt * 0.5)
         end
         vBall = vBall + linAccel * (dt * 0.45)
         local vRel = vBall - myVel
-        pRel = pRel + vRel * dt
-        local curDist = pRel.Magnitude
-        if curDist < minDist then
-            minDist = curDist
+        local pCur = pPrev + vRel * dt
+
+        -- Exact closest point on swept segment pPrev -> pCur to player origin (0,0,0) prevents supersonic tunneling!
+        local seg = pCur - pPrev
+        local segLenSq = seg:Dot(seg)
+        local alpha = (segLenSq > 1e-4) and math.clamp(-(pPrev:Dot(seg)) / segLenSq, 0, 1) or 1
+        local closestPt = pPrev + seg * alpha
+        local segDist = closestPt.Magnitude
+        if segDist < minDist then
+            minDist = segDist
         end
-        if hitTime == math.huge and curDist <= contactRadius then
-            local gap = math.max(prevDist - curDist, 0.01)
-            local frac = math.clamp((prevDist - contactRadius) / gap, 0, 1)
-            hitTime = (i - 1 + frac) * dt
+        if hitTime == math.huge and segDist <= contactRadius then
+            hitTime = (i - 1 + alpha) * dt
+            if pCur.Magnitude > contactRadius and segLenSq > 1e-4 then
+                -- Refine entry point earlier along the swept segment
+                local dPrev = pPrev.Magnitude
+                if dPrev > contactRadius and (dPrev - segDist) > 0.01 then
+                    local entryFrac = alpha * math.clamp((dPrev - contactRadius) / (dPrev - segDist), 0, 1)
+                    hitTime = (i - 1 + entryFrac) * dt
+                end
+            end
         end
-        prevDist = curDist
+        pPrev = pCur
     end
     return hitTime, minDist
 end
@@ -1183,7 +1206,7 @@ local function solveQuadraticTTI(distance: number, approachVel: number, approach
         return math.huge
     end
     local v = math.max(approachVel, 0)
-    local a = Config.Parry.AccelCurve and math.clamp(approachAccel, -320, 850) or 0
+    local a = Config.Parry.AccelCurve and math.clamp(approachAccel, -400, 2400) or 0
     if math.abs(a) < 8 then
         return (v > 1) and (d / v) or math.huge
     end
@@ -1393,7 +1416,7 @@ TitleLbl.Font = Enum.Font.GothamBold
 TitleLbl.TextSize = 12
 TitleLbl.TextColor3 = THEME.TextPrimary
 TitleLbl.TextXAlignment = Enum.TextXAlignment.Left
-TitleLbl.Text = "DELTA · Blade Ball v1.6"
+TitleLbl.Text = "DELTA · Blade Ball v1.7"
 TitleLbl.Parent = Header
 
 local TabHolder = Instance.new("Frame")
@@ -2177,13 +2200,20 @@ local function stepParryCombat()
             local backpedalLagPad = recedingSpeed * math.clamp(pingSec * 0.55, 0.015, 0.075)
             local effDist = math.max(dist - contactRadius - backpedalLagPad, 0)
 
-            -- Continuous near (<=18m) -> far (>=70m) interpolation prevents early swings far out & late swings up close
+            -- Detect multi-hit / supersonic ability states (e.g. Slashes of Fury ComboCounter, Raging Deflection, Force, Singularity)
+            local isFuryMultiHit = (inst:FindFirstChild("ComboCounter") ~= nil)
+                or (lpChar ~= nil and lpChar:FindFirstChild("FuryHighlight") ~= nil)
+            local isSupersonic = (track.Speed >= 240 or relSpeed >= 240)
+            local isExtremeSpeed = (track.Speed >= 420 or relSpeed >= 420)
+
+            -- Continuous near (<=18m) -> far (>=70m) interpolation + extra safety margin at supersonic speed
             local farAlpha = math.clamp((dist - 18) / 52, 0, 1)
             local accelWeight = math.clamp(1 - (dist - 32) / 140, 0.32, 1.0)
-            local effectivePing = pingSec * (0.58 + 0.42 * farAlpha)
-            local baseWindow = Config.Parry.TriggerWindowSec * (0.86 + 0.14 * farAlpha)
+            local speedLeadBoost = isExtremeSpeed and 0.042 or (isSupersonic and 0.024 or 0)
+            local effectivePing = pingSec * (isSupersonic and (0.76 + 0.24 * farAlpha) or (0.58 + 0.42 * farAlpha))
+            local baseWindow = Config.Parry.TriggerWindowSec * (0.86 + 0.14 * farAlpha) + speedLeadBoost
             local offsetSec = Config.Parry.TimingOffsetMs / 1000
-            local triggerLimit = math.clamp(baseWindow + effectivePing + offsetSec, 0.04, 0.62)
+            local triggerLimit = math.clamp(baseWindow + effectivePing + offsetSec, 0.04, 0.68)
 
             -- Floor closing speed during backpedaling so a homing ball closing onto your lagged server hitbox never triggers late
             local closingFloor = (recedingSpeed > 4) and (track.ApproachVel * 0.78) or (track.ApproachVel * 0.35)
@@ -2191,16 +2221,16 @@ local function stepParryCombat()
             local dampedAccel = appAccel * accelWeight
             local linearTti = solveQuadraticTTI(effDist, effectiveClosingVel, dampedAccel)
 
-            -- Relative straight CPA + 3D Curved-Arc Intercept (detects sideways & vertical High-Up/Downward curves!)
+            -- Relative straight CPA + Anti-Tunneling 3D Curved-Arc Intercept
             local relVelSq = relVel:Dot(relVel)
             local cpaTime = (relSpeed > 2 and relVelSq > 1)
-                and math.clamp(-(toBall:Dot(relVel)) / relVelSq, 0, math.min(triggerLimit + 0.06, 0.40))
+                and math.clamp(-(toBall:Dot(relVel)) / relVelSq, 0, math.min(triggerLimit + 0.06, 0.42))
                 or 0
             local cpaDist = (toBall + relVel * cpaTime).Magnitude
 
             local isCurvingNow = (track.TurnRate > 0.38) or (now < track.CurvedUntil) or (alignDot < 0.80)
             local curvedTti, curvedMinDist = math.huge, cpaDist
-            if isCurvingNow then
+            if isCurvingNow or isSupersonic then
                 curvedTti, curvedMinDist = simulateCurvedIntercept(
                     toBall,
                     track.Vel,
@@ -2208,17 +2238,17 @@ local function stepParryCombat()
                     track.AngVel,
                     track.Accel * accelWeight,
                     contactRadius + backpedalLagPad,
-                    math.min(triggerLimit + 0.16, 0.42)
+                    math.min(triggerLimit + 0.16, 0.44)
                 )
             end
             local tti = (curvedTti < linearTti) and curvedTti or linearTti
-            local effCpaDist = isCurvingNow and math.min(cpaDist, curvedMinDist) or cpaDist
+            local effCpaDist = (isCurvingNow or isSupersonic) and math.min(cpaDist, curvedMinDist) or cpaDist
 
-            -- Exact 3D distance at which the ball crosses into the sword strike window (includes trailing server hurtbox pad)
+            -- Exact 3D distance at which the ball crosses into the sword strike window (expanded ceiling for 1000+ st/s balls!)
             local forwardClosing = math.max(effectiveClosingVel, 0)
             local accelTerm = 0.5 * math.max(dampedAccel, 0) * triggerLimit * triggerLimit
-            local reqRadius = math.clamp(contactRadius + backpedalLagPad + forwardClosing * triggerLimit + accelTerm, 14.0, 260)
-            local ringRadius = math.clamp(contactRadius + backpedalLagPad + math.max(effectiveClosingVel, track.Speed * 0.78) * triggerLimit + accelTerm * 0.5, 14.0, 260)
+            local reqRadius = math.clamp(contactRadius + backpedalLagPad + forwardClosing * triggerLimit + accelTerm, 14.0, 650)
+            local ringRadius = math.clamp(contactRadius + backpedalLagPad + math.max(effectiveClosingVel, track.Speed * 0.78) * triggerLimit + accelTerm * 0.5, 14.0, 650)
 
             if relevant and tti < primaryTTI then
                 primaryTTI = tti
@@ -2290,10 +2320,11 @@ local function stepParryCombat()
                     track.ParriedVolley = true
                 end
             elseif parryActive and (not spamHoldGlobal) and relevant and (track.Speed > 1.5 or relSpeed > 4.0) then
-                -- Curve-aware Anti-Curve guard: holds wide fake loops until DotRate bends inward or ball nears criticalTime
-                local criticalTime = math.max(effectivePing + 0.068, 0.088)
+                -- High-speed & Fury aware Anti-Curve guard: never stall supersonic shots waiting for DotRate!
+                local criticalTime = isExtremeSpeed and (effectivePing + 0.145)
+                    or (isSupersonic and (effectivePing + 0.115) or math.max(effectivePing + 0.068, 0.088))
                 local curveSafe = true
-                if Config.Parry.AntiCurve and tti > criticalTime then
+                if Config.Parry.AntiCurve and not isExtremeSpeed and not isFuryMultiHit and tti > criticalTime then
                     local cpaAllowance = math.max(contactRadius + backpedalLagPad + 7.5 + farAlpha * 4.5, reqRadius * 0.48)
                     local bendingAway = (track.DotRate <= 0.08)
                     if isCurvingNow and bendingAway and effCpaDist > cpaAllowance and alignDot < Config.Parry.CurveSensitivity then
@@ -2305,23 +2336,24 @@ local function stepParryCombat()
                     end
                 end
 
-                -- Re-arm failsafe if ball remains dangerously inbound after cooldown window
-                if track.ParriedVolley and Config.Parry.EmergencyFailsafe and (now - track.ParryFiredAt) > 0.34 and (tti <= criticalTime or effDist <= 12.5) then
+                -- Faster re-arm failsafe for supersonic rallies & Slashes of Fury multi-hit combos
+                local rearmDelay = isFuryMultiHit and 0.11 or (isSupersonic and 0.16 or 0.34)
+                if track.ParriedVolley and Config.Parry.EmergencyFailsafe and (now - track.ParryFiredAt) > rearmDelay and (tti <= criticalTime or effDist <= (isSupersonic and 20.0 or 12.5)) then
                     track.ParriedVolley = false
                 end
 
                 if not track.ParriedVolley and curveSafe then
-                    -- Never fire on straight distance alone while a curved ball is still swinging sideways/outward
                     local straightAlign = (not isCurvingNow) and (alignDot >= (0.58 + 0.12 * farAlpha))
-                    local inStrikeDist = (dist <= reqRadius) and (straightAlign or (curvedTti <= triggerLimit))
-                    local closeGuarantee = (effDist <= 5.2 and (isTargeted or dotInward > 0.30) and (dotInward > 0.25 or track.ApproachVel > 2 or relApproachVel > 1 or curvedMinDist <= contactRadius + backpedalLagPad + 2.5))
+                    local inStrikeDist = (dist <= reqRadius) and (isExtremeSpeed or straightAlign or (curvedTti <= triggerLimit))
+                    local closeGuarantee = (effDist <= (isSupersonic and 7.5 or 5.2) and (isTargeted or dotInward > 0.30) and (dotInward > 0.25 or track.ApproachVel > 2 or relApproachVel > 1 or curvedMinDist <= contactRadius + backpedalLagPad + 2.5))
                     if tti <= triggerLimit or inStrikeDist or closeGuarantee then
-                        fireParryAction(cam, lpRoot, false)
+                        -- Force-unlock local SwordsController cooldown gate on supersonic rallies & Fury slashes
+                        fireParryAction(cam, lpRoot, isSupersonic or isFuryMultiHit)
                         track.ParryFiredAt = now
                         track.ParriedVolley = true
                     end
                 elseif Config.Ability.AutoAbility and track.ParriedVolley and (now - track.ParryFiredAt) < 0.36 then
-                    if Config.Ability.TriggerMode == "Emergency" and tti <= (0.11 + effectivePing * 0.5) and dist < 19 then
+                    if Config.Ability.TriggerMode == "Emergency" and tti <= (0.11 + effectivePing * 0.5) and dist < (isSupersonic and 36 or 19) then
                         fireAbilityAction()
                     end
                 end
